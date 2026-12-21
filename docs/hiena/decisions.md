@@ -1,0 +1,199 @@
+# Hiena decisions
+
+Decision log for the `pi-hiena` fork. Later entries supersede earlier ones; when a decision changes, update the
+affected docs in the same change. Dates are 2026-12-21 unless noted.
+
+## D1 — Fork layout and upstream policy
+
+**Status:** accepted.
+
+**Context:** The fork starts as a clean copy of the Pi monorepo (baseline `d974c3f45`, packages `1.10.0`). The
+repo is large (coding-agent, TUI, Chord, Durable, p2, p4) and maintaining a permanent fork of everything is
+expensive.
+
+**Decision:** Keep upstream packages unchanged. Add fork work under new workspace paths with a `@pi-hiena`
+scope: `packages/hiena-core` (`@pi-hiena/core`), `packages/hiena-pi` (`@pi-hiena/pi`), `apps/hiena`
+(`@pi-hiena/hiena`, binary `hiena`), `extensions/hiena-chrome`, and `docs/hiena`. Upstream packages may change
+only when an integration need or bug fix requires it: keep the patch minimal, explain it in the commit, and
+record the deviation in this log. Do not rename or restructure upstream packages.
+
+**Consequences:** upstream merges stay tractable; Hiena code follows the repo's TypeScript, check, and test
+rules; fork identity lives in new packages and docs, not in renamed upstream packages.
+
+## D2 — Foundation: Pi extension first, Durable standalone later
+
+**Status:** accepted.
+
+**Context:** Options were forking/stripping `pi-coding-agent`, starting from `pi-agent-core`, using
+`pi-durable`/`pi-chord` app patterns (p4), or building a new runtime. The agent loop, providers, sessions,
+compaction, extension API, code mode, and Durable primitives already exist.
+
+**Decision:** Phase 1 ships `@pi-hiena/pi`, a Pi extension package, backed by a separate service in
+`@pi-hiena/core`. Phase 3 adds a standalone `apps/hiena` runtime on `@earendil-works/pi-durable` for durable
+sessions, approval gates, and subagent allowlists. Do not strip or fork `pi-coding-agent` for security tooling.
+Do not depend on Chord/p4 in phase 1; reuse those patterns only when the web inspector needs them.
+
+**Consequences:** fastest path to an agent that can test; no upstream agent-core changes; standalone app reuses
+the same service and tools later.
+
+## D3 — Separate Hiena service as the enforcement and storage owner
+
+**Status:** accepted.
+
+**Context:** An in-process extension has the same OS permissions as Pi, and its code runs next to the model's
+tool arguments. Scope, audit, redaction, and finding verification must be hard to bypass and shared across
+sessions.
+
+**Decision:** One service per `HIENA_HOME` (`run/hiena.sock`, mode `0600`, inside a `0700` directory) owns the
+engagement store, scope engine, browser, proxy supervisor, HTTP client, evidence/findings/validations, and
+audit. The Pi extension holds no policy state, no store connection, no credentials; it forwards calls over NDJSON
+with cancellation. No TCP listener for the service in phase 1.
+
+**Consequences:** extra process to start (auto-started by the adapter, singleton lock); service is the only
+SQLite writer; CLI and future web inspector share it; same-OS-user processes remain inside the trust boundary
+(see [security.md](security.md)).
+
+## D4 — Scope is enforced by the service, deny-wins, user-mutated only
+
+**Status:** accepted.
+
+**Context:** Bug-hunting agents browse attacker-controlled content; system-prompt rules are not enforcement.
+The model must not be able to widen its own authorization.
+
+**Decision:** Scope is a versioned policy of host/scheme/port/path/method matchers (no regex), deny-wins,
+default-deny, with rate/concurrency limits and private-address blocking. Every active action checks scope in
+the service, including each redirect hop and the resolved address; DNS is resolved before connect and pinned for
+that attempt. Safe methods (`GET`, `HEAD`, `OPTIONS`) are the default method set; state-changing methods must be
+explicitly listed by the user. Scope changes are CLI-only and audited; tools can only read `scope_status`.
+Blocked actions send nothing and are audited.
+
+**Consequences:** scope is an authorization boundary for Hiena-mediated actions, not an OS firewall; shell/bash
+tools remain outside it until phase 6. Users must configure write methods deliberately.
+
+## D5 — Browser: dedicated Chrome profile over CDP pipe; personal Chrome via MV3 extension
+
+**Status:** accepted.
+
+**Context:** Chrome 136+ refuses remote debugging on the default user-data directory; extracting/decrypting a
+personal profile's cookies is brittle and risky. Agents need real authenticated sessions and visible login
+flows (MFA/CAPTCHA).
+
+**Decision:** Default is a headed dedicated Chrome profile per engagement under `$HIENA_HOME/profiles`, launched
+by the service with `--remote-debugging-pipe` (no TCP debugging port), using a small in-repo CDP client (no
+Playwright/Puppeteer dependency). Network capture via CDP `Network` feeds the flow store. Personal Chrome mode
+(phase 3) is an MV3 extension that attaches `chrome.debugger` only to tabs the user explicitly shares, over a
+paired loopback WebSocket; it never touches profile files or unshared tabs.
+
+**Consequences:** login/MFA done manually in a visible window; cookies stay inside Chrome and are never exported
+to the model; no browser automation dependency; personal mode has a per-tab consent step and Chrome's debugging
+infobar.
+
+## D6 — Direct CDP capture first; mitmproxy sidecar second
+
+**Status:** accepted.
+
+**Context:** CDP `Network` observes browser traffic without a CA or TLS interception; a proxy is needed for
+non-browser clients and full interception/replay capture. mitmproxy is the chosen proxy engine.
+
+**Decision:** Phase 1 captures browser traffic via CDP and Hiena's HTTP client; flow store, replay, and diff do
+not wait for the proxy. Phase 2 adds a `mitmproxy` sidecar (user-installed, version-checked) with an in-repo
+Python addon streaming NDJSON over a unix socket (0600) to the service. Proxy binds loopback only; CA lives in a
+`0700` confdir and is trusted only by explicit CLI command with user authentication. Addon queues are bounded
+and drop with counters instead of stalling traffic.
+
+**Consequences:** MVP avoids CA setup; TLS interception is opt-in and reversible; Python is confined to the
+sidecar; XHR/replay still needs the same flow schema.
+
+## D7 — Secrets stay out of model context; fixed redaction
+
+**Status:** accepted.
+
+**Context:** Prompt-injected pages can try to read cookies/tokens; tool outputs and logs are model-visible and
+often stored.
+
+**Decision:** Fixed redaction of `cookie`, `set-cookie`, `authorization`, `proxy-authorization`, `x-api-key`,
+`x-auth-token` header values on every model-visible path; no tool argument disables it; users may add header
+names per engagement. Cookies/authorization stay in Chrome or in stored raw request data on disk; raw replay
+inherits them server-side and allows set/remove by name without revealing values. Credential profiles (phase 3)
+live in the macOS Keychain and inject at send time; the model sees only profile names. Errors and audit args go
+through the same redactor. No model tool fetches raw secrets or CA keys.
+
+**Consequences:** some testing needs model-visible tokens (those come from target responses, not session
+storage); export `--raw` is CLI-only and audited.
+
+## D8 — Evidence-first findings; verified requires deterministic validation
+
+**Status:** accepted.
+
+**Context:** LLM-claimed vulnerabilities are noisy; "verified" must mean something reproducible.
+
+**Decision:** Evidence is immutable and references flows/artifacts. Finding statuses are `hypothesis`,
+`reproduced`, `verified`, `rejected`. The model may set hypothesis/reproduced/rejected via `finding_update`
+(reproduced requires evidence). Only `finding_verify` sets `verified`: it performs a fresh scope-checked replay
+of the reproducer flow and evaluates a fixed deterministic predicate (`status`, `header_contains`,
+`body_contains`, `json_equals`), storing a `val_*` row and replay flow; passing sets verified, failing leaves
+status unchanged. User CLI overrides are allowed and audited with actor `user`.
+
+**Consequences:** false verified claims require a matching deterministic check; model outputs remain bounded;
+users retain override power explicitly.
+
+## D9 — UI: CLI/TUI and local web inspector; no Tauri in the MVP
+
+**Status:** accepted.
+
+**Context:** A Burp-like desktop app was proposed (Tauri 2 + React). The workflow and data formats are not yet
+proven; p4/p2 already demonstrate local server + web UI patterns in this repo.
+
+**Decision:** Phase 1 ships CLI + Pi TUI integration. Phase 3 adds a loopback-only read-only web inspector with
+a per-run token. A Tauri shell is reconsidered only after the workflow stabilizes and gets its own decision
+entry. No Node/Python/Rust desktop stack is required for the MVP.
+
+**Consequences:** less packaging work; UI surfaces share the service API; desktop packaging deferred.
+
+## D10 — Model tools: snake_case names, explicit set, no privileged tools
+
+**Status:** accepted.
+
+**Context:** Tool names are prompt surface and code mode identifiers; a small explicit surface is easier to
+audit than many overlapping tools.
+
+**Decision:** Tools use snake_case subsystem prefixes (`browser_*`, `flow_*`, `http_send`, `evidence_*`,
+`finding_*`, `scope_status`, later `proxy_*`, `recon_*`). All tools act on the active engagement; no tool
+switches engagement or scope, edits audit, reveals raw secrets, starts/stops the proxy, trusts the CA, evaluates
+arbitrary JS, or runs shells. Tools are available to code mode as `tools.<name>`, which is the recommended
+fan-out path. Exact contracts are in [tools.md](tools.md).
+
+**Consequences:** any new tool with security impact needs a decision entry; tool schema changes update
+tools.md and tests.
+
+## D11 — Approval gates and subagents only in the Durable runtime
+
+**Status:** accepted.
+
+**Context:** Durable already provides `beforeTool` hooks that can sleep on signals for approvals, subagent tool
+allowlists, task graphs, and crash resume. Pi's extension model lacks durable parking.
+
+**Decision:** Phase 1-2 rely on scope config, rate limits, and CLI-only privileged actions. Phase 3 introduces
+Durable sessions with approval gates for high-impact actions; phase 5 introduces role subagents (recon read-only,
+web, validator limited to verification/reads, lead orchestrating) via Durable allowlists. No subagent machinery
+in the Pi extension MVP.
+
+**Consequences:** approval UX and standalone runtime are phase 3 work, not MVP blockers; Durable remains the
+source of truth for durable orchestration.
+
+## D12 — Storage: one SQLite DB per engagement + content-addressed artifacts
+
+**Status:** accepted.
+
+**Context:** Flows have large bodies and metadata; evidence and audit must survive crashes; the model must never
+query storage directly.
+
+**Decision:** Per-engagement SQLite (WAL, single service writer) for flows, messages, evidence, findings,
+validations, audit, scope revisions; bodies/screenshots/downloads in content-addressed SHA-256 artifact files
+under the same engagement directory; raw headers in the DB, raw bodies in artifacts; all under `0700` dirs and
+`0600` files. Model-facing reads go through the presenter only. Schema invariants and tables are in
+[data-model.md](data-model.md).
+
+**Consequences:** dedupe of identical bodies; simple backup by directory copy (with DB checkpoint); same-user
+disk access trivially reads raw data (trust boundary documented); future engines (Cloudflare DO etc.) out of
+scope.

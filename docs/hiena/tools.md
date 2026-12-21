@@ -1,0 +1,577 @@
+# Hiena tools
+
+Status: proposed contracts. Inputs/outputs below are the intended model-facing schema; exact JSON Schema /
+TypeBox definitions land with the implementation. Tool availability is phased (see
+[roadmap.md](roadmap.md)); calling an unavailable tool returns `not_supported`.
+
+All tools act on the single active engagement of the service. There is no `engagement` parameter anywhere, by
+design (see [security.md](security.md#model-capability-limits)).
+
+## Common rules
+
+- **Names**: snake_case with a subsystem prefix (`browser_*`, `flow_*`, `http_*`, `evidence_*`, `finding_*`,
+  `proxy_*`, `recon_*`). The same names are callable from code mode as `tools.browser_open(...)`,
+  `tools.flow_search(...)`, and so on.
+- **Argument validation** happens in the service against the declared schema; invalid args return
+  `invalid_arguments` with a short reason and no side effects.
+- **Errors** are returned as text starting with `Error [<code>]: <message>` plus `details: { code, ... }`. Codes
+  used across tools: `engagement_missing`, `scope_denied`, `rate_limited`, `invalid_arguments`, `not_supported`,
+  `browser_unavailable`, `tab_not_found`, `ref_stale`, `flow_not_found`, `evidence_not_found`,
+  `finding_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
+  `reason` (`not_in_scope`, `method_not_allowed`, `port_not_allowed`, `scheme_not_allowed`,
+  `private_address`, `redirect_blocked`) and the normalized URL; blocked actions are audited, never secret.
+- **Engagement** is implicit. `scope_status` returns the active engagement and policy.
+- **Redaction** is fixed on every output path: sensitive header values (see
+  [security.md](security.md#secret-handling-and-redaction)) appear as `<redacted>`. No tool has a switch to
+  disable it.
+- **Truncation** is explicit: previews carry `truncated`, exact `size`, and content hash/artifact reference when
+  a body was cut. Binary bodies return metadata, not text.
+- **Audit**: every call writes `tool_call` with redacted args and outcome; active network actions additionally
+  write `network_request` or `scope_denied`; state changes write their own events.
+
+## Limits
+
+Defaults are per call; the service caps any client-supplied limit at the maximum. Stored data is never truncated
+by these limits; they apply to what is returned to the model.
+
+| Value | Default | Max |
+| --- | --- | --- |
+| `flow_search` / list rows | 50 | 200 |
+| Body preview (`bodyLimit`) | 16 KiB (16384 bytes) | 64 KiB (65536 bytes) |
+| Stored captured body (per request/response) | — | 16 MiB via CDP, 32 MiB via proxy/http; larger is stored truncated with `body_truncated` |
+| Console entries (`limit`) | 100 | 500 |
+| WebSocket message preview (`flow_messages`) | 8 KiB per message, 50 messages | 32 KiB, 200 messages |
+| Snapshot output (`maxChars`) | 16000 chars | 64000 chars |
+| Diff preview | 16 KiB | 64 KiB |
+| `browser_wait` timeout | 10 s | 60 s (or 10 min for `kind: "user"`) |
+| `http_send` / `flow_replay` timeout | 30 s | 120 s |
+
+## Tool lifecycle
+
+```text
+validate args → active engagement → tool preconditions → scope + rate limit (active actions)
+  → execute → record flow/evidence/finding/validation → present (redact + cap) → audit → return
+```
+
+Scope-blocked actions perform no network I/O and create no flow; they return `scope_denied` and are audited.
+Actions that pass scope but fail at the network level create a flow with an error and return an error summary
+containing its `flowId`.
+
+## Browser tools
+
+The browser is the engagement's dedicated Chrome profile (phase 1). Every tab is a handle `tab_*`; element refs
+come from the latest `browser_snapshot` of that tab and fail with `ref_stale` after navigation or if the node is
+gone.
+
+### `browser_open`
+
+Opens a tab in the engagement browser. Starts Chrome if not running (headed, dedicated profile). If `url` is
+given it must pass scope; otherwise the tab opens at `about:blank`.
+
+```ts
+{ url?: string } → { tab: string, url: string, title: string }
+```
+
+### `browser_tabs`
+
+```ts
+{} → { tabs: Array<{ tab: string, url: string, title: string, active: boolean }> }
+```
+
+### `browser_navigate`
+
+Navigates the tab. Redirect hops are scope-checked; a blocked hop fails the call with `scope_denied`
+(`redirect_blocked`) and leaves the tab at the last safe page.
+
+```ts
+{ tab: string, url: string, wait?: "load" | "domcontentloaded" | "none" }  // default "load"
+→ { tab: string, url: string, title: string, status?: number }
+```
+
+### `browser_snapshot`
+
+Returns a compact, bounded text representation of the page for reasoning and action:
+
+- `view: "actionable"` (default): visible interactive elements with refs (`e1`, `e2`, ...), their role/name,
+  and a bounded text excerpt of the page.
+- `view: "text"`: visible text only, no refs.
+
+Output is target-derived content; it may contain arbitrary text. It is returned as tool text with page
+provenance, never executed or interpreted by Hiena.
+
+```ts
+{ tab: string, view?: "actionable" | "text", maxChars?: number }
+→ { snapshotId: string, text: string, truncated: boolean, refCount: number }
+```
+
+### `browser_click`
+
+Clicks an element from the latest snapshot. If the click starts a navigation, the navigation guard checks scope
+before the request goes out; a blocked navigation returns `scope_denied`, and the call result notes it.
+
+```ts
+{ tab: string, ref: string }
+→ { tab: string, url: string, title: string, navigated: boolean }
+```
+
+### `browser_type`
+
+Sets text in an input, textarea, or contenteditable element from the latest snapshot. `mode: "replace"`
+(default) selects existing content and replaces it; `"append"` keeps it. Does not submit; use `browser_press`
+for Enter. Typing a value that triggers page JS is fine; form submission is guarded like any navigation.
+
+```ts
+{ tab: string, ref: string, text: string, mode?: "replace" | "append" }
+→ { tab: string, url: string }
+```
+
+### `browser_press`
+
+Sends a key or key chord to the focused element/page. Supported keys: `Enter`, `Escape`, `Tab`,
+`Backspace`, `Delete`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `PageUp`, `PageDown`, `Home`, `End`,
+and chords with `Mod+` (Command on macOS) or `Ctrl+`/`Alt+`/`Shift+` with a single letter or key above.
+Unsupported keys return `invalid_arguments`.
+
+```ts
+{ tab: string, key: string }
+→ { tab: string, url: string, title: string }
+```
+
+### `browser_scroll`
+
+Scrolls the page or the nearest scrollable element under focus.
+
+```ts
+{ tab: string, direction: "down" | "up" | "top" | "bottom", amount?: number }  // pixels; default one viewport
+→ { tab: string }
+```
+
+### `browser_wait`
+
+Waits for a condition. `selector` uses CSS selectors only. `network_idle` means no more than `idleMs` (default
+500) without in-flight requests. `kind: "user"` pauses for manual user interaction (login/MFA/CAPTCHA) and
+returns when the user resumes via CLI/UI or the timeout expires; it is audited.
+
+```ts
+{ tab: string,
+  for: { kind: "load" }
+     | { kind: "selector", selector: string, state?: "present" | "visible" | "removed" }
+     | { kind: "network_idle", idleMs?: number }
+     | { kind: "user" },
+  timeoutMs?: number }
+→ { satisfied: boolean, waitedMs: number }
+```
+
+### `browser_screenshot`
+
+Captures the viewport or full page. Returns an image block (visible to a multimodal model) and stores the PNG
+as an artifact.
+
+```ts
+{ tab: string, scope?: "viewport" | "page" }
+→ { artifactHash: string, width: number, height: number, truncated?: boolean } + image block
+```
+
+### `browser_console`
+
+Returns buffered console messages, page errors, and browser log entries for the tab, in order, bounded.
+Messages captured since the tab opened; use `afterSeq` to page.
+
+```ts
+{ tab: string, afterSeq?: number, limit?: number }
+→ { entries: Array<{ seq: number, level: "debug"|"log"|"info"|"warn"|"error", text: string, url?: string, line?: number }>, nextSeq: number, truncated: boolean }
+```
+
+### `browser_close`
+
+Closes one tab. Closing the browser itself is a CLI/service action, not a model tool.
+
+```ts
+{ tab: string } → { closed: true }
+```
+
+## Traffic tools
+
+Flows are created by browser capture, proxy capture (phase 2), `http_send`, `flow_replay`, and
+`finding_verify`. Flow ids are `flw_*`. Headers are returned as ordered `[name, value]` pairs with sensitive
+values replaced by `<redacted>`.
+
+### `http_send`
+
+Sends a new request through Hiena's guarded HTTP client. Scope is checked before every hop; redirects default to
+`manual` (the `3xx` response is recorded and returned). `auth: { kind: "browser", tab }` sends the request from
+that tab's page context so the browser attaches its live cookies (CORS limitations apply); `{ kind: "none" }`
+is the default. `{ kind: "credential", name }` is phase 3 (Keychain profiles) and returns `not_supported`
+before then.
+
+```ts
+{
+  method: string,
+  url: string,
+  headers?: Array<[string, string]>,
+  body?: { kind: "text", text: string } | { kind: "base64", data: string },
+  auth?: { kind: "none" } | { kind: "browser", tab: string } | { kind: "credential", name: string },
+  redirects?: "manual" | "follow",          // default "manual"; follow stops at 5 hops
+  timeoutMs?: number
+}
+→ FlowResult
+```
+
+`FlowResult` (shared by `http_send`, `flow_replay`):
+
+```ts
+{
+  flowId: string,
+  request: { method: string, url: string, headers: Array<[string, string]> },   // redacted values
+  response?: {
+    status: number, mime: string | null, size: number,
+    headers: Array<[string, string]>,       // redacted values
+    bodyPreview?: { kind: "text", text: string, truncated: boolean, artifactHash: string }
+               | { kind: "binary", size: number, mime: string | null, artifactHash: string }
+  },
+  error?: { code: string, message: string }    // network/TLS/timeout failures recorded as flows
+}
+```
+
+### `flow_search`
+
+Filters completed flows. `urlText` is a case-insensitive substring match on the URL only (no body/header
+search in phase 1). `statuses` entries are exact numbers or inclusive `[min, max]` ranges. Results are newest
+first; `cursor` pages.
+
+```ts
+{
+  filter?: {
+    source?: "browser" | "proxy" | "http" | "replay",
+    hosts?: string[],                       // normalized hostnames
+    methods?: string[],
+    statuses?: Array<number | [number, number]>,
+    mimePrefix?: string,
+    tab?: string,
+    parentFlowId?: string,
+    sinceMs?: number, untilMs?: number,     // epoch ms
+    urlText?: string
+  },
+  limit?: number,
+  cursor?: string
+}
+→ {
+  items: Array<{
+    id: string, source: string, method: string, url: string,
+    status: number | null, mime: string | null,
+    requestSize: number, responseSize: number | null,
+    startedAt: number, durationMs: number | null,
+    tab?: string, parentFlowId?: string, errorCode?: string
+  }>,
+  nextCursor?: string
+}
+```
+
+### `flow_get`
+
+Returns one flow: metadata, redacted request and response headers, and bounded body previews. Binary bodies
+are described, not returned. `bodyLimit` applies per body preview (request and response independently).
+
+```ts
+{ flowId: string, bodyLimit?: number }
+→ {
+  id: string, source: string, parentFlowId?: string, tab?: string,
+  startedAt: number, durationMs: number | null, scopeRevision: number,
+  request: {
+    method: string, url: string, httpVersion?: string,
+    headers: Array<[string, string]>,       // redacted values
+    body?: BodyPreview
+  },
+  response: {
+    status: number | null, httpVersion?: string, mime: string | null,
+    headers: Array<[string, string]>,       // redacted values
+    body?: BodyPreview
+  },
+  error?: { code: string, message: string },
+  wsMessageCount?: number
+}
+```
+
+`BodyPreview` is
+`{ kind: "text", text, truncated, size, artifactHash } | { kind: "binary", size, mime, artifactHash } |
+{ kind: "empty" }`, plus `bodyUnavailable?: true` when capture lost the body.
+
+### `flow_replay`
+
+Resends a stored flow with overrides. Transport determines how the request is rebuilt:
+
+- `"raw"` (default): stored request line, headers (including stored `Cookie`/`Authorization`, invisible to the
+  model), and body are used as the base; overrides are applied in the service.
+- `"tab"` (requires `tab`): the stored request is sent from that tab's page context with live browser
+  credentials; browser-managed headers (`cookie`, `host`, `content-length`, `connection`, `origin`, `referer`,
+  hop-by-hop) are dropped from the inherited set, and the page's own origin/CORS rules apply.
+
+Overrides: `method` and `url` replace values (URL scope-checked); `headers.set` replaces by case-insensitive
+name or appends; `headers.remove` deletes by name; `body` replaces it, or `{ kind: "none" }` removes it (omitted
+keeps the stored body). The resulting flow records `parent_flow_id`; timestamps/duration are new.
+
+```ts
+{
+  flowId: string,
+  transport?: "raw" | "tab",
+  tab?: string,
+  overrides?: {
+    method?: string,
+    url?: string,
+    headers?: { set?: Array<[string, string]>, remove?: string[] },
+    body?: { kind: "text", text: string } | { kind: "base64", data: string } | { kind: "none" }
+  },
+  redirects?: "manual" | "follow",
+  timeoutMs?: number
+}
+→ FlowResult
+```
+
+### `flow_diff`
+
+Deterministic structural comparison of two flows, computed in the service. Header values are redacted; for
+sensitive headers only "changed" is reported. Body comparison picks text unified diff for text bodies and a
+bounded JSON pointer change list for JSON bodies; binary bodies compare sizes and hashes. Output previews are
+capped by `bodyLimit`.
+
+```ts
+{ a: string, b: string, bodyLimit?: number }
+→ {
+  a: string, b: string,
+  status: { a: number | null, b: number | null, changed: boolean },
+  headers: {
+    added: string[], removed: string[],
+    changed: Array<{ name: string, redacted: boolean }>
+  },
+  body: {
+    kind: "text" | "json" | "binary" | "empty" | "missing",
+    changed: boolean,
+    summary: string,
+    diffPreview?: string, truncated?: boolean
+  }
+}
+```
+
+### `flow_messages` (phase 2)
+
+Returns captured WebSocket frames for a flow with a WebSocket upgrade, paginated by `afterSeq`.
+
+```ts
+{ flowId: string, afterSeq?: number, limit?: number }
+→ {
+  messages: Array<{
+    seq: number, direction: "sent" | "received", atMs: number,
+    opcode: "text" | "binary", size: number,
+    preview: string,                        // text preview or hex/description; truncated as needed
+    truncated: boolean
+  }>,
+  nextSeq: number
+}
+```
+
+### `proxy_status` (phase 2)
+
+Read-only proxy and capture health. State is changed only by user CLI (`hiena proxy start|stop|trust-ca`).
+
+```ts
+{} → {
+  available: boolean, running: boolean, address?: string,   // e.g. "127.0.0.1:8080"
+  capturedFlows: number, droppedFlows: number,
+  ca: { trusted: boolean }
+}
+```
+
+## Evidence and finding tools
+
+### `evidence_save`
+
+Creates an immutable evidence record referencing at least one existing flow or artifact. `artifacts` are hashes
+returned by `browser_screenshot` or other capture results. Returns the evidence id and digest.
+
+```ts
+{
+  title: string,
+  note: string,
+  flows?: string[],
+  artifacts?: string[]
+}
+→ { evidenceId: string, digest: string, createdAt: number }
+```
+
+### `evidence_list`
+
+```ts
+{ flowId?: string, findingId?: string, limit?: number }
+→ { items: Array<{ evidenceId: string, title: string, note: string, flowIds: string[], artifactHashes: string[], createdAt: number }> }
+```
+
+### `finding_create`
+
+Creates a finding in `hypothesis`. `severity` is `info | low | medium | high | critical`; `category` is a short
+free-form label (for example "IDOR", "XSS", "auth bypass"); `cwe` is an optional identifier like "CWE-639".
+
+```ts
+{
+  title: string,
+  severity: "info" | "low" | "medium" | "high" | "critical",
+  category?: string,
+  cwe?: string,
+  targetUrl?: string,
+  summary: string,
+  steps: string[],
+  evidenceIds?: string[]
+}
+→ Finding
+```
+
+### `finding_update`
+
+Patches a finding and links/unlinks evidence. `status` may be set to `hypothesis`, `reproduced`, or `rejected`;
+setting `reproduced` requires at least one linked evidence record. `verified` is rejected with
+`invalid_arguments`; only `finding_verify` sets it. Rejecting a verified finding clears `validationId` but keeps
+the validation rows in history.
+
+```ts
+{
+  findingId: string,
+  patch?: {
+    title?: string, severity?: Severity, category?: string, cwe?: string,
+    targetUrl?: string, summary?: string, steps?: string[],
+    status?: "hypothesis" | "reproduced" | "rejected"
+  },
+  addEvidence?: string[],
+  removeEvidence?: string[]
+}
+→ Finding
+```
+
+### `finding_get` / `finding_list`
+
+```ts
+{ findingId: string } → Finding
+
+{
+  filter?: { status?: FindingStatus, severity?: Severity, text?: string },
+  limit?: number, cursor?: string
+} → { items: Finding[], nextCursor?: string }
+```
+
+`Finding`:
+
+```ts
+{
+  findingId: string, title: string, severity: Severity,
+  category?: string, cwe?: string, targetUrl?: string,
+  summary: string, steps: string[],
+  status: "hypothesis" | "reproduced" | "verified" | "rejected",
+  evidenceIds: string[], validationId?: string,
+  createdAt: number, updatedAt: number
+}
+```
+
+### `finding_verify`
+
+Deterministic verification. Takes the request from `flowId` (the reproducer flow), replays it fresh inside
+scope and rate limits using raw transport with inherited stored headers, records the new flow, and evaluates the
+check against the new response. On pass, stores a `val_*` record, sets the finding to `verified` and sets
+`validationId`. On fail, the finding status is unchanged and the result describes the mismatch. The purpose is to prevent a model from claiming verification without a reproducible signal.
+
+Checks (tagged union, `kind` field):
+
+- `{ kind: "status", equals: number }`
+- `{ kind: "header_contains", name: string, value: string }` — case-insensitive header name, literal substring
+  on the redacted-visible decoded value? No: evaluated on the real header value in the service, literal match,
+  case-sensitive value.
+- `{ kind: "body_contains", text: string }` — literal, case-sensitive match in the decoded body; fails for
+  binary or missing bodies.
+- `{ kind: "json_equals", pointer: string, value: JsonValue }` — RFC 6901 JSON Pointer into a JSON body, deep
+  equality.
+
+```ts
+{
+  findingId: string,
+  flowId: string,
+  check: { kind: "status", equals: number }
+       | { kind: "header_contains", name: string, value: string }
+       | { kind: "body_contains", text: string }
+       | { kind: "json_equals", pointer: string, value: JsonValue }
+}
+→ {
+  passed: boolean,
+  validationId: string,
+  replayFlowId: string,
+  findingId: string,
+  status: FindingStatus,          // resulting status
+  detail: string
+}
+```
+
+A network error during verification still records the replay flow and returns `passed: false` with details;
+it is not a scope bypass.
+
+## Scope tool
+
+### `scope_status`
+
+Returns the active engagement and its current policy, read-only. This is what the model can see of scope.
+
+```ts
+{} → {
+  engagement: { id: string, name: string },
+  scopeRevision: number,
+  policy: {
+    rules: ScopeRule[],
+    limits: { requestsPerSecond: number, perHostPerSecond: number, maxConcurrent: number },
+    network: { allowPrivateAddresses: boolean },
+    browser: { profileId: string, subresourcePolicy: "observe" | "block_outside" },
+    redaction: { extraHeaders: string[] }
+  }
+}
+```
+
+Exact rule shape is in [data-model.md](data-model.md#scope-policy). There is no `scope_set` tool.
+
+## Recon tools
+
+### `recon_endpoints` (phase 4)
+
+Extracts endpoint candidates deterministically from captured response bodies (HTML, JavaScript, JSON) without
+sending requests. Sources are the given flows or the most recent matching flows. Quotes/URL-escapes are decoded
+with bounds; duplicates are grouped. Each candidate is marked with whether the current scope would allow it
+(using the same scope engine). The model can then probe in-scope candidates with `http_send`.
+
+```ts
+{ flowIds?: string[], limit?: number }
+→ {
+  candidates: Array<{
+    url: string,
+    host: string,
+    path: string,
+    sourceFlows: string[],
+    inScope: boolean
+  }>,
+  truncated: boolean
+}
+```
+
+## Code mode example
+
+Scripts orchestrate tools without flooding context. The example searches in-scope captured flows, replays one
+with a changed parameter, and diffs the responses; the model sees only the compact return value:
+
+```js
+const hits = await tools.flow_search({
+  filter: { host: "app.example.test", methods: ["GET"], statuses: [200] },
+  limit: 20,
+});
+const base = hits.items[0];
+if (!base) return "no flows";
+const replayed = await tools.flow_replay({
+  flowId: base.id,
+  overrides: { headers: { set: [["X-Test", "hiena"]] } },
+});
+const diff = await tools.flow_diff({ a: base.id, b: replayed.flowId });
+return { base: base.id, replay: replayed.flowId, changed: diff.body.changed, summary: diff.body.summary };
+```
+
+Scope, rate limits, audit, and redaction apply to every call a script makes, exactly as for direct calls.

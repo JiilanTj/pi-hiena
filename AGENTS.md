@@ -31,6 +31,32 @@
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `TUI_KEYBINDINGS` (`packages/tui`) or `APP_KEYBINDINGS` (`packages/coding-agent`) so they stay configurable.
 - Never modify `packages/ai/src/models.generated.ts` directly; update the catalog definitions in `packages/ai/catalog/` instead (see its README), then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes. The generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it, and don't look for it in git history.
 
+## Pi Hiena (fork)
+
+Hiena is the agentic bug-hunting harness this fork adds on top of Pi. Its docs live in `docs/hiena/` and are
+binding: read `docs/hiena/README.md`, `design.md`, `security.md`, and `decisions.md` in full before changing Hiena
+code, tools, or docs; read `tools.md` and `data-model.md` when changing contracts or storage.
+
+- Fork policy: keep upstream packages (`packages/*` from upstream, `apps/p2`, `apps/p4`, upstream docs) as close to
+  upstream as possible. Hiena work lives in `packages/hiena-core`, `packages/hiena-pi`, `apps/hiena`,
+  `extensions/hiena-chrome`, and `docs/hiena`. Change an upstream package only when necessary, keep the patch
+  minimal, and explain it in the commit; record architectural deviations in `docs/hiena/decisions.md`.
+- New packages use the `@pi-hiena/*` scope and are wired into root `tsconfig.json` paths and `vitest.config.ts`
+  projects. Because the root check covers only `packages/*` and `apps/p4`, `apps/hiena` needs its own check step in
+  `scripts/check.mjs`.
+- Security rules in `docs/hiena/security.md` are mandatory: scope checks run in `@pi-hiena/core` before every active
+  network action, navigation, and redirect hop; the model never receives raw secrets or CA keys; scope, audit, and
+  `verified` finding status are never model-settable; untrusted page/response content is bounded and never evaluated
+  in the service; artifacts, profiles, sockets, and CA files follow the modes in the docs.
+- New tools are snake_case, act only on the active engagement, pass through the service presenter (redaction and
+  truncation caps) on every result and error path, and are documented in `docs/hiena/tools.md`. A new privileged
+  capability needs a `decisions.md` entry first. Scope and new network/secret-touching tools require the negative
+  security tests listed in `security.md` and `roadmap.md`.
+- Python is only allowed for the mitmproxy sidecar under `packages/hiena-core/sidecars/mitmproxy/`; the service,
+  tools, and browser controller are TypeScript.
+- Do not run upstream release or publish scripts (`release:*`, `publish*`) against this fork without a decision
+  entry: they target `@earendil-works/*` npm publishing and upstream infrastructure.
+
 ## Chord v2 Code Style
 
 Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and when reviewing. The model is pi-durable's source.

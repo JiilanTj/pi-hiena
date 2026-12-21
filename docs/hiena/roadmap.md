@@ -1,0 +1,183 @@
+# Hiena roadmap
+
+Status: phase plan as of 2026-12-21. Each phase is a vertical slice that can be run and tested; do not start a
+phase before the previous phase's acceptance criteria pass. New ideas go into the phase they belong to or into
+[decisions.md](decisions.md), not into the current slice.
+
+Foundation reminder: keep upstream Pi packages untouched unless a decision records why. New code lives in
+`packages/hiena-core`, `packages/hiena-pi`, `apps/hiena`, `extensions/hiena-chrome`, and `packages/hiena-core/sidecars`.
+
+## Phase table
+
+| Phase | Theme | Main deliverables |
+| --- | --- | --- |
+| 0 | Design | `docs/hiena/*`, AGENTS.md rules, fork README notice (this change) |
+| 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI |
+| 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking |
+| 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates |
+| 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples |
+| 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export |
+| 6 | Isolation and macOS hardening | Sandboxed shell/VM execution for untrusted work, strict profile, packaging |
+
+## Phase 0: design (done with this change)
+
+Deliverables: `docs/hiena/README.md`, `design.md`, `security.md`, `tools.md`, `data-model.md`, `roadmap.md`,
+`decisions.md`; Hiena section in `AGENTS.md`; fork notice in root `README.md`.
+
+Acceptance: docs cross-reference each other consistently; `npm run check` still passes (no code changed).
+
+## Phase 1: MVP vertical slice
+
+Goal: an agent running in Pi can, inside a user-created engagement scope, drive an authenticated dedicated
+Chrome, see captured traffic, replay a modified request, diff responses, save evidence, and verify a finding —
+with scope, redaction, and audit enforced by the service.
+
+Deliverables:
+
+1. **`@pi-hiena/core`**
+   - Engagement lifecycle (`init`, `use`, `list`, open DB, schema version, migrations), active engagement
+     resolution from `state.json`/`HIENA_ENGAGEMENT`.
+   - Scope engine: policy validation, normalization/matcher, deny-wins, safe-method default, redirect loop,
+     private-address/DNS checks, rate limits/concurrency. Unit tests for the full scope matrix.
+   - Store: SQLite schema from [data-model.md](data-model.md), single writer, WAL, artifacts (atomic writes,
+     0700/0600), audit append, redacting presenter, body caps/truncation.
+   - Guarded HTTP client: `http_send` with raw/auth-browser modes, redirect policy, timeouts, body decode/cap,
+     error flows.
+   - Flow tools: `flow_search`, `flow_get`, `flow_replay` (raw and tab transports), `flow_diff`.
+   - Evidence/finding tools: `evidence_save`, `evidence_list`, `finding_create`, `finding_update`,
+     `finding_get`, `finding_list`, `finding_verify` with the four checks.
+   - Browser controller: Chrome discovery, dedicated profile launch with `--remote-debugging-pipe`, CDP
+     transport, tab lifecycle, snapshot/refs, click/type/press/scroll/wait/screenshot/console, network capture
+     into flows, main-frame navigation guard, `browser_wait({ for: { kind: "user" } })`.
+   - Service: Unix socket server (`run/hiena.sock`, 0600, singleton lock), NDJSON protocol, schema validation,
+     cancellation, auto-start from adapter, graceful shutdown of Chrome.
+2. **`@pi-hiena/pi`**
+   - Pi extension package registering the phase 1 tools; forwards calls to the service; maps results and errors.
+   - Package instructions (system prompt snippet via extension) summarizing the workflow and that scope is
+     enforced outside the model.
+3. **`apps/hiena`**
+   - `hiena` CLI: `init`, `use`, `list`, `scope show/add/remove/set`, `service`, `browser start/status/stop`,
+     `flow list/show`, `evidence list`, `finding list/show`, `audit export`; usable with the service running or
+     as the service entry.
+4. **Workspace wiring**
+   - New packages added to root `tsconfig.json` paths and `vitest.config.ts` projects; `apps/hiena` added to
+     `scripts/check.mjs` (its own Biome/tsc step) if it lives outside root `packages/*` type checking.
+   - Package tests run with the repo's vitest conventions; no network/paid providers in tests.
+
+Acceptance criteria (manual script against a local fixture app, automated where possible):
+
+1. `hiena init demo`, `hiena scope add` for `http://127.0.0.1:<port>` with `allowPrivateAddresses: true`
+   (test fixture), `hiena use demo`; no scope mutation tool exists.
+2. `browser_open` launches dedicated Chrome headed; `browser_navigate` reaches the fixture page; snapshot returns
+   interactive refs; click/type/press work; stale refs fail with `ref_stale`.
+3. Navigating or submitting to an out-of-scope host returns `scope_denied` (`redirect_blocked` for redirects),
+   sends nothing, and writes an audit event. Private address without the policy flag is denied.
+4. Browser XHR/fetch/downloads produce `browser` flows; `flow_search` filters by host/method/status; `flow_get`
+   returns headers with `<redacted>` for `cookie`/`authorization`/`set-cookie`; raw cookie values never appear
+   in any tool output.
+5. `flow_replay` modifies a query/header/body value and creates a `replay` flow whose `parent_flow_id` points at
+   the original; raw transport inherits hidden Cookie; `flow_diff` reports deterministic status/header/body
+   changes; `http_send` works with `auth: { kind: "none" }` and `{ kind: "browser", tab }`.
+6. `evidence_save` creates immutable evidence from flows/artifacts; `finding_create` starts as hypothesis;
+   `finding_update` reaches reproduced only with evidence; `finding_verify` on a passing check sets verified
+   with a `val_*` and a fresh replay flow; a failing check leaves status unchanged; the model cannot set
+   verified directly.
+7. Rate limit (for example `requestsPerSecond: 1`) denies excess calls with `rate_limited`; `Retry-After`
+   backoff works in `follow` mode.
+8. Every state change and active network action has an audit event; `hiena audit export` emits valid JSONL;
+   `hiena flow list` works from the CLI; service restart preserves flows/evidence/findings/audit and profile
+   cookies.
+9. Unit/integration tests: scope matrix (including IDN, IPv4/IPv6/mapped, trailing dots, redirects, DNS
+   pinning), redaction on every tool output including errors, store CRUD/atomic artifacts, replay/diff,
+   finding transitions/verify, socket protocol/cancellation, service singleton. Browser integration tests use the
+   locally installed Chrome and the fixture server; they skip with a clear message if Chrome is absent.
+10. `npm run check` passes and the new packages' test files pass via the repo test runner.
+
+Explicitly not in phase 1: mitmproxy/proxy capture, WebSocket messages tool, personal Chrome extension,
+credential profiles, standalone Durable sessions, web inspector, recon/fuzz tools, subagents, Tauri.
+
+## Phase 2: proxy and traffic depth
+
+Deliverables: mitmproxy addon + supervisor + unix socket stream; proxy flows (`source: "proxy"`); CA commands
+(`proxy trust-ca`/`untrust-ca`/`status`); `proxy_status` tool; `flow_messages` tool (WebSocket frames from
+browser/proxy); optional `browser.subresourcePolicy: "block_outside"`; capture drop counters and audit
+`capture_dropped`; `hiena gc`; retention docs.
+
+Acceptance: `hiena proxy start` runs mitmproxy bound to 127.0.0.1 only; browsing through the configured proxy
+captures flows into the same store; CA trust/untrust requires explicit CLI user action and reports fingerprint;
+proxy crash does not take the service down; dropped capture is reported without stalling traffic; WS frames are
+listed/capped/redacted; proxy capture does not bypass scope for `http_send`/`flow_replay`/browser navigation.
+
+## Phase 3: standalone app, inspector, credentials, personal Chrome
+
+Deliverables:
+
+- `apps/hiena` standalone runtime on `@earendil-works/pi-durable`: durable conversations tied to engagements,
+  resume after crash, `beforeTool` approval gates for configured high-impact actions (wired to CLI/TUI prompt
+  and signal), local web inspector (flows/evidence/findings, read-only, loopback + per-run token).
+- Credential profiles in macOS Keychain (`hiena credential add <name>` reading values from stdin/TTY, never
+  argv); `http_send`/`flow_replay` `auth.kind: "credential"`; audit `credential_used` with profile name only.
+- MV3 extension `extensions/hiena-chrome`: pairing code flow, loopback WebSocket, `chrome.debugger` per
+  explicitly shared tab, `browser_tabs`/tools over shared tabs, detach handling.
+- Decision entries for items left open in design.md (web stack, session/engagement mapping, approval UX).
+
+Acceptance: standalone `hiena` runs a durable session that survives service/agent restart; inspector shows
+redacted flows and findings behind the loopback token; credential values never appear in model context, logs,
+or audit; extension shares only the chosen tab, detaching breaks tool calls cleanly, and other tabs' URLs never
+reach the service.
+
+## Phase 4: recon and controlled fuzzing
+
+Deliverables: `recon_endpoints` deterministic extractor (HTML/JS/JSON, bounded, in-scope marking); a bounded
+intruder/fuzz capability (CLI-driven payload sets + concurrency + rate limits + result storage as flows) exposed
+as tool(s) only with explicit scope/approval semantics; code mode recipe examples in docs/tests; performance
+benches for flow search at 100k rows.
+
+Acceptance: endpoint extraction is deterministic on fixtures and never executes target JS; fuzzing respects
+rate/concurrency limits, stops on cancel, records every request, never leaves scope; recipes run offline
+against the fixture server.
+
+## Phase 5: multi-agent and reporting
+
+Deliverables: Durable subagent roles with tool allowlists (recon: read tools; web: browser/flow tools;
+validator: `finding_verify`/reads only; lead: orchestration), approval gate integration, report generator
+(Markdown/JSON, redacted by default, raw only via explicit user export), decision on report format from
+design.md open questions.
+
+Acceptance: a subagent cannot call tools outside its allowlist (tested); only the validator/lead workflow can
+produce verified findings; generated reports reference evidence and pass redaction tests.
+
+## Phase 6: isolation and macOS hardening
+
+Deliverables: sandboxed/remote execution option for untrusted work (container/VM via `packages/env` or a
+documented local runner), strict profile with no unsandboxed `bash`/file tools, egress constraints for the
+sandbox, optional signed/notarized desktop shell (Tauri decision recorded), security review against
+[security.md](security.md).
+
+Acceptance: strict-mode engagement cannot make outbound requests outside scope even through shell tools (tested
+against a canary listener); docs state the exact residual risks; no release claims exceed tested behavior.
+
+## Test strategy across phases
+
+- Unit tests for pure logic (scope matcher/canonicalization, policy validation, redaction, diff, check
+  evaluation, hashing/artifact paths, schema validation).
+- Integration tests for the service over its Unix socket with a local fixture HTTP server; browser tests use the
+  installed Chrome and skip cleanly when unavailable; proxy tests use a local mitmproxy when available.
+- Negative security tests are part of acceptance for each network/secret-touching tool: out-of-scope URL,
+  redirect to out-of-scope, private address/DNS rebinding, redaction in every response and error, model attempt to
+  set verified/mutate scope/inject raw-secret flags (tools do not exist; schema rejects unknown fields).
+- No real external targets, paid providers, or network access in the default test run. No secrets in fixtures
+  beyond obvious test tokens; assertions check their absence in output.
+- Repo conventions: tests live in each package under `test/`, one file per source mechanism by concept;
+  shared-worker rules in root `AGENTS.md` apply (`vitest.shared-setup.ts`, isolated files marked when needed).
+- Benchmarks: flow search and snapshot latency budgets from design.md are measured in phase 1 benches, not
+  guessed.
+
+## Open items to resolve before phase 1 implementation lands
+
+1. Confirm Chrome path discovery list and minimum Chrome version for `--remote-debugging-pipe` on macOS.
+2. Pick SQLite binding (`node:sqlite` availability on Node 22.19 vs pinned dependency) and confirm build/lint
+   rules for a native-free dependency set.
+3. Finalize path canonicalization edge-case table with tests before accepting the scope engine.
+4. Finalize Pi extension package manifest/entry layout so `pi -e ./packages/hiena-pi` (or package install) works
+   from this monorepo without publishing.

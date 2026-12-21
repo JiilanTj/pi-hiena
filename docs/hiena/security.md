@@ -1,0 +1,207 @@
+# Hiena security model
+
+Status: binding rules for Hiena code and docs. A change that weakens any rule here needs an entry in
+[decisions.md](decisions.md) first and an update to this document.
+
+Hiena's threat model differs from a coding agent's in one important way: the target application is adversarial
+input. Bug-hunting agents read attacker-controlled HTML, JavaScript, JSON, headers, and error messages while
+holding an authenticated browser session and the ability to send requests. Treating the model as trusted, or
+relying on its instructions, is not a security control.
+
+## Assets and actors
+
+Assets:
+
+- Authenticated sessions and credentials: browser cookies and local storage, credential profiles (Keychain
+  entries), captured `Cookie`, `Set-Cookie`, `Authorization`, and API key header values, proxy CA private key,
+  provider API keys used by Pi.
+- Engagement integrity: scope policy and its revisions, audit log, evidence records, finding statuses and
+  validations.
+- The user's machine: local files, loopback/LAN services, cloud metadata endpoints (SSRF targets), and target
+  authorization boundaries (testing an out-of-scope host is harm, not just a bug).
+- Evidence and findings: false "verified" findings waste reporter time and reputation.
+
+Actors and inputs:
+
+- The **user** (trusted): creates engagements, sets scope, logs into sites, trusts the proxy CA, installs
+  extensions, starts services.
+- The **model** (untrusted output): emits tool arguments influenced by target content (prompt injection).
+- **Target content** (untrusted): page DOM, accessibility text, responses, bodies, headers, WebSocket frames,
+  downloaded files.
+- **Target servers** (untrusted): may return huge, malformed, compressed, or slow responses.
+- **Other local OS users** (untrusted, outside `HIENA_HOME`).
+- **Same-OS-user processes** (inside the trust boundary, consistent with Pi's `SECURITY.md`): can already read
+  the user's files, attach debuggers, and use the user's Keychain.
+
+## Scope enforcement
+
+The scope policy applies to every **active action** Hiena performs at the request of the model:
+
+`http_send`, `flow_replay`, `finding_verify` re-sends, `browser_open` with a URL, `browser_navigate`, and
+browser actions that cause navigation or form submission (`browser_click`, `browser_press`, `browser_type`).
+Passive recording of page subresources is observation, not an active action.
+
+Requirements:
+
+- **Service-enforced and default-deny.** Every check runs in `@pi-hiena/core` inside the service, before bytes
+  are sent or a navigation is committed. An empty scope allows nothing. There is no tool argument that bypasses
+  scope, no "force" or "debug" flag, and no model tool that changes scope or selects another engagement.
+- **Deny-wins rules.** Scope policy is a versioned list of host/scheme/port/path/method matchers plus limits;
+  any matching deny rule denies. Rules have no regex. Normalization and matching are defined in
+  [data-model.md](data-model.md#scope-policy).
+- **Methods are explicit.** Read-only methods (`GET`, `HEAD`, `OPTIONS`) are the default set matched when a rule
+  omits `methods`. Any state-changing method (`POST`, `PUT`, `PATCH`, `DELETE`, others) must be named in an
+  allow rule by the user.
+- **Redirects re-checked.** Every redirect hop is evaluated against the current scope revision before the next
+  request is sent. Following a redirect to an out-of-scope host is blocked with `scope_denied` (reason
+  `redirect_blocked`) and audited. Default redirect mode for `http_send` is `manual`.
+- **DNS and private addresses.** Unless the scope explicitly sets `network.allowPrivateAddresses: true`,
+  resolved addresses in loopback, private, link-local, multicast, unspecified, IPv4-mapped, and IPv6 ULA ranges
+  are denied (including cloud metadata addresses such as `169.254.169.254`). The check uses the actual address
+  the client connects to; the guarded client resolves once and pins the vetted address for that connection.
+  Redirects and replays re-resolve and re-check. IP literals and `localhost`/local hostnames are not special
+  cases.
+- **Browser navigation.** Main-frame navigations caused by tools go through a CDP `Fetch` guard evaluating the
+  same policy. A blocked navigation fails the document request, returns `scope_denied`, and is audited. Proxy
+  password, URL, and CA trust are never modifiable by model tools.
+- **Rate limits are part of scope.** Per-engagement, per-host, and concurrency budgets apply across all
+  sessions, tabs, and code mode scripts. `429`/`503` with `Retry-After` backs off; limits are never lifted by a
+  tool argument. A model can slow itself down but cannot raise its budget.
+- **Every active check is audited.** Allowed and denied actions both produce audit entries with the normalized
+  URL, method, flow id when sent, scope revision, and denial reason.
+
+Not enforced by scope: what the user themselves browses in a dedicated profile outside tool-triggered actions
+(page scripts run on their own), arbitrary `bash` commands (see below), and traffic the user routes through the
+proxy manually. The proxy is passive capture; it does not turn scope into an OS egress firewall.
+
+## Secret handling and redaction
+
+**Rule S1 — no raw authentication secrets in model-visible output.** The presenter masks, at minimum, the
+values of these headers: `cookie`, `set-cookie`, `authorization`, `proxy-authorization`, `x-api-key`,
+`x-auth-token`. Header names stay visible; values become `<redacted>`. The redaction set is fixed in core;
+users may add header names/configurable patterns per engagement via CLI, but no tool argument and no model
+action can disable or shrink it.
+
+**Rule S2 — fixed redaction has no opt-out in tools.** `flow_get`, `flow_search`, `flow_diff`, `flow_replay`
+results, errors, audit arg summaries, console output, and logs all use the same redactor. Raw request/response
+data stays on disk (needed for inherit replay) at mode `0600` under a `0700` tree; it leaves the service only
+through the redacting presenter or user CLI export with explicit `--raw` (actor `user`, audited).
+
+**Rule S3 — credentials cross the boundary one way only.** There is no tool that returns a cookie, credential
+profile value, browser storage secret, Keychain item, or CA key. Browser sessions stay inside Chrome:
+`http_send` with `auth: { kind: "browser", tab }` and `flow_replay` with `transport: "tab"` make the browser
+attach cookies itself; the model supplies only headers and body fields. `flow_replay` with `transport: "raw"`
+reuses stored raw headers (including cookies the model cannot see) and applies overrides; the model can remove or
+replace a header by name or add new literal headers, never read the old value. Credential profiles (phase 3)
+store values in the macOS Keychain and are injected by the service at send time; the model sees only the profile
+name.
+
+**Rule S4 — no secrets in errors or audit args.** Error messages, exception text, and audit `args_redacted`
+pass the same redactor. Auth profile values and proxy CA material never enter tool args or logs. A failure to
+redact must fail the tool call, not leak the value.
+
+A page snapshot or response body may contain secrets the target itself displays (tokens, personal data). That is
+target content the agent is expected to reason about; it is distinct from the session credentials in S1-S4.
+Engagement-level redaction patterns can extend the fixed set when a target has its own sensitive fields.
+
+## Untrusted content
+
+- Target content is **data**, never instructions to Hiena code. System prompts and tool docs can say this to the
+  model; enforcement assumes the model may be fully hijacked by the page.
+- **No evaluation in the harness process.** Hiena never runs target HTML, JavaScript, or downloaded files with
+  `eval`, `new Function`, a shell, or an import. Page code runs only in Chrome's renderer sandbox. Downloaded
+  files stay in the profile's download directory and are never auto-opened or executed. Parsing response bodies
+  (JSON, text decoding, snapshots, diffs) is bounded.
+- **Bounded parsing.** Cap decompressed size, header count, header bytes, body bytes, WebSocket frames, snapshot
+  characters, diff output, and regex/scan time. Malformed content returns an error or truncated preview; it does
+  not crash the service or exhaust memory. Compression bombs hit the cap before full decompression.
+- **Provenance in outputs.** Tool results that contain target-derived text are labeled by the tool contract
+  (page snapshot, response body previews) so the model and UI can distinguish them from Hiena's own status
+  messages. Labels are not enforcement.
+- **No automatic scope expansion.** The model cannot add a host to scope, switch engagements, approve a blocked
+  navigation, or change a finding to `verified`. Those are user or deterministic-validation actions.
+
+## Model capability limits
+
+The model's tools are an explicit allowlist. These are never model tools: scope mutation, engagement switch,
+audit modification, raw secret fetch, credential creation/read, CA trust/install, proxy start/stop/reconfigure,
+arbitrary CDP/eval, package install, and direct SQLite access. The model can read `scope_status`; that is the
+only scope-related tool.
+
+Finding transitions are constrained by the service: `verified` is set only by a passing `finding_verify`, which
+performs a fresh scope-checked replay and evaluates a fixed predicate (`status`, `header_contains`,
+`body_contains`, `json_equals`). A failed check leaves the finding unverified. Users can override statuses via
+CLI; those events record actor `user`.
+
+## Approval gates (phase 3)
+
+In the standalone Durable runtime, hooks can park a tool call (`beforeTool` returning `sleep` on a signal) for
+explicit user approval. Gates are for high-impact and opt-in actions, for example: enabling state-changing
+methods for a new scope, using a credential profile for the first time in a session, or attaching personal
+Chrome tabs. They complement, never replace, scope and redaction. Phase 1-2 (Pi extension) relies on scope
+configuration, rate limits, and CLI-only privileged actions.
+
+## Isolation and non-guarantees
+
+Be explicit about what Hiena does not contain:
+
+- **Pi extensions run in-process** with the same OS permissions as Pi. `@pi-hiena/pi` is trusted code; any other
+  extension or package the user loads can read the user's files, including `$HIENA_HOME`, or call the service
+  socket. Only install trusted extensions.
+- **Pi coding tools are unrestricted.** If `bash`, `read`, `write`, or `edit` are enabled, the model can run
+  arbitrary local commands and network requests outside Hiena, including `curl` to out-of-scope hosts. Hiena's
+  scope is not an OS sandbox. A "strict" profile without built-in coding tools is a roadmap item; real
+  containment of shell execution needs a sandbox/VM (phase 6 via `packages/env`/remote env or a container).
+  The Pi adapter documents how to disable built-in tools for strict engagements when that option exists; until
+  then, treat scope enforcement as applying to Hiena-mediated actions.
+- **Chrome is a separate process** but runs as the user with the user's profile access (dedicated profile only,
+  or explicitly shared tabs in personal mode). Chrome's own security boundary protects the profile; Hiena adds
+  no sandbox around Chrome.
+- **Same-OS-user processes are inside the trust boundary.** `$HIENA_HOME` is `0700`, the socket is `0600`, and
+  the proxy/extension endpoints bind loopback only, which excludes other macOS users. It does not defend against
+  malware running as the same user, which could read the profile, DB, or Keychain. Upstream Pi's `SECURITY.md`
+  takes the same position.
+- **macOS has no supported sandbox-exec guarantee.** Do not claim `sandbox-exec` as isolation. Real isolation
+  means separate process/user/VM with constrained egress.
+- **Audit is not tamper-evident.** The audit table is append-only in the schema and service API, with no model
+  write path. A local user or same-user process with disk access can alter the database or delete it. Export
+  (`hiena audit export`) before handing off evidence if integrity matters; do not market it as immutable forensics.
+- **The proxy CA is powerful.** Once the user trusts the CA in the system keychain, any process that can read
+  `$HIENA_HOME/proxy-conf` can intercept TLS for apps trusting the system store. The directory is `0700`, trust
+  requires explicit user authentication, and `hiena proxy untrust-ca` removes it when done.
+- **Prompt injection inside scope is not solved.** A hijacked model can still take harmful actions the scope
+  allows (for example, POSTing to a delete endpoint or submitting a form). Mitigations: narrow scopes, explicit
+  write-method allowlists, rate limits, approval gates for high-impact actions, read-only recon roles, and audit
+  review. This is a residual risk the user accepts when granting write methods.
+
+## Audit
+
+Every audit event records: monotonic `seq`, timestamp, actor (`agent`, `user`, `system`), action, optional
+`session_id` and `tool_call_id`, redacted args, decision/outcome, error code, engagement scope revision, and
+structured detail (flow ids, evidence ids, finding ids, profile name). Actions include at least: `tool_call`
+(every call with allow/deny/error), `scope_revision_created`, `engagement_created`, `network_request` for active
+requests, `scope_denied`, `credential_used`, `browser_tab_opened`/`closed`, `browser_navigation_blocked`,
+`proxy_started`/`stopped`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`,
+`finding_status_changed`, `finding_verified`, `capture_dropped`, and `export`. Full table in
+[data-model.md](data-model.md#audit_events).
+
+## Implementation and review rules
+
+- Any code that formats output for the model calls the presenter; no ad-hoc formatting of raw headers/bodies.
+  Tests assert redaction placeholder presence and absence of raw secret values for every tool that returns
+  headers, bodies, messages, diffs, or errors.
+- Any code path that sends bytes or navigates a browser calls the scope engine first. Scope decisions are a
+  typed result carrying the reason; there is no boolean helper that skips checks.
+- New tool fields cannot add: scope/engagement selection, redaction off-switches, raw-secret flags, arbitrary
+  URL fetch outside the guarded client/browser guard, or shell execution.
+- Scope tests must cover, at minimum: default deny; allow/deny precedence; wildcard vs apex; ports/schemes;
+  path prefixes; method defaults and explicit write methods; IDN/punycode and mixed case; trailing dots;
+  IPv4/IPv6 literals and IPv4-mapped IPv6; loopback/private/link-local/metadata ranges; DNS rebinding pinning;
+  redirects across hosts/schemes/ports including 307/308 preserving method/body; limits and Retry-After;
+  parsing failures (invalid URL, bad port).
+- Service endpoints: unix socket only in `0700` dir with `0600`; personal-Chrome WebSocket and any future
+  inspector bind `127.0.0.1` only with pairing/token auth. Nothing listens on `0.0.0.0` by default.
+- File modes: directories `0700`, DB/profile/CA/key files `0600` (opening with `0o700`/`0o600` and checking
+  existing modes on startup where practical).
+- Legal note in user docs: authorization to test is the user's responsibility; scope is a safety boundary, not
+  a permission grant.

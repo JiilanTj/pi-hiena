@@ -1,0 +1,69 @@
+# Hiena
+
+Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). It gives a Pi agent a scoped
+Chrome, captured HTTP traffic, scope-checked request replay and diffing, evidence capture, and findings that need
+a reproducible validation before they count as verified.
+
+Status (2026-12-21): design phase. No Hiena code exists yet. The documents here are the binding plan and rules
+for the implementation; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
+
+## Reading path
+
+| Document | What it settles |
+| --- | --- |
+| [design.md](design.md) | Architecture: processes, service, browser, proxy, HTTP client, stores, model integration, layout |
+| [security.md](security.md) | Threat model, scope enforcement, redaction, credential handling, trust boundaries, audit |
+| [tools.md](tools.md) | Model-facing tool catalog: inputs, outputs, semantics, errors, limits |
+| [data-model.md](data-model.md) | Engagement directory, SQLite schema, scope policy JSON, IDs, artifacts, redaction rules |
+| [roadmap.md](roadmap.md) | Phases 0-6 with deliverables, acceptance criteria, and test strategy |
+| [decisions.md](decisions.md) | Decision log; later entries supersede earlier ones |
+
+Read `README.md`, `design.md`, `security.md` and `decisions.md` in full before changing Hiena code or docs. Read
+`tools.md` and `data-model.md` when changing tool contracts or storage. The agent-facing working rules for this
+fork are in [AGENTS.md](../../AGENTS.md) under "Pi Hiena (fork)".
+
+## What Hiena adds
+
+Pi stays the agent runtime. Hiena adds a local service that owns everything security-relevant outside the model
+and the agent process:
+
+- **Scope engine**: a default-deny engagement policy checked in the service before every active network action,
+  including redirects and resolved addresses.
+- **Browser**: a dedicated Chrome profile per engagement driven over CDP, with automatic network capture. Later,
+  a personal-Chrome mode through an MV3 extension that shares individual tabs with explicit user consent.
+- **Traffic store**: captured flows from the browser, an optional mitmproxy sidecar, and Hiena's own HTTP client,
+  with content-addressed artifacts and fixed redaction on every model-visible path.
+- **Replay and diff**: resend a stored request with overrides, raw or from a browser tab, and compare responses
+  deterministically.
+- **Evidence and findings**: immutable evidence records, findings with explicit status transitions, and
+  `finding_verify` as the only way for the model to mark a finding verified.
+- **Audit**: every tool call, scope change, active request, credential use, evidence and finding transition.
+
+## Planned layout
+
+New work lives in fork-owned paths. Upstream packages are not renamed or restructured.
+
+```text
+packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/proxy/HTTP, service
+  sidecars/mitmproxy/                mitmproxy addon (Python), shipped as an asset of hiena-core
+packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools
+apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, later standalone app and web UI
+extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
+docs/hiena/                          this documentation
+```
+
+## Ground rules
+
+- Only test targets you own or have written permission to test. Scope enforcement bounds what the agent can do;
+  it is not authorization.
+- The model is not trusted to keep scope, secrets, or findings honest. Enforcement lives in the service
+  (`@pi-hiena/core`), never in the system prompt.
+- Every finding needs evidence; `verified` needs a passing deterministic validation, not a model claim.
+- Keep the fork close to upstream Pi. Add packages and apps; touch upstream packages only when a documented
+  reason requires it.
+
+## Upstream baseline
+
+This fork starts from upstream Pi at `d974c3f45` (2026-12-16), all packages at version `1.10.0`. Upstream docs
+describe Pi's agent loop, coding-agent, TUI, Chord, Durable and apps; they remain accurate for those packages.
+Hiena docs describe additions only and do not change upstream behavior until the corresponding code lands.

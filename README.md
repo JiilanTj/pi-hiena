@@ -8,6 +8,11 @@
   <a href="https://www.npmjs.com/package/@earendil-works/pi-coding-agent"><img alt="npm" src="https://img.shields.io/npm/v/@earendil-works/pi-coding-agent?style=flat-square" /></a>
 </p>
 
+> **Pi Hiena.** This fork adds Hiena, an agentic bug-hunting harness, on top of Pi. Design, security rules, tools,
+> and roadmap start at [docs/hiena/README.md](docs/hiena/README.md). Hiena work lives in new `@pi-hiena/*` packages
+> and apps; upstream packages stay unchanged unless a decision in
+> [docs/hiena/decisions.md](docs/hiena/decisions.md) says otherwise.
+
 > New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 # Pi
