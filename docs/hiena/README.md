@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="Pi Hiena logo" src="assets/hiena-logo.svg" width="112">
+  <img alt="Pi-Hiena logo" src="assets/pi-hiena.svg" width="112">
 </p>
 
 # Hiena
@@ -21,8 +21,11 @@ subagent roles (`recon`, `web`, `validator`) with enforced tool allowlists plus 
 tool (`subagent`), and CLI report export (`hiena export`, Markdown/JSON, redacted by default, explicit `--raw`).
 Phase 6 adds the network-none container sandbox tool `sandbox_exec`, the strict engagement profile
 (`hiena strict`), security review findings ([security-review.md](security-review.md)), and the Tauri deferral
-decision (D24). Phase 7 remains planned for human-in-the-loop E2E checks. The documents here are the binding
-plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
+decision (D24). Phase 7 remains planned for human-in-the-loop E2E checks. Additional fork tooling (2026-12-23):
+`pihiena` launcher with isolated profile, Hiena TUI header/theme/side panel (D25-D29), any-method default scope
+rules (D28), and the `knowledge_grabber` research tool with curated cards plus allowlisted live CVE/CWE/CAPEC/
+KEV/OSV/EPSS lookups (D30). The documents here are the binding plan and rules; the upstream Pi docs stay in
+`README.md` and `packages/*/docs`.
 
 ## Reading path
 
@@ -72,10 +75,16 @@ pihiena --engagement my-bounty --scope https://app.example.com/api
 ```
 
 The Hiena extension adds a branded header (engagement, scope revision, allow/deny counts, strict/private state,
-and hints), a footer status line, working/thinking labels, and refreshes them after user-confirmed scope changes.
-Pi sessions and auth live under `$HIENA_HOME/agent`; Pi's startup resource listing and update banners are hidden
-in `pihiena`. Existing engagements/scopes are reused. The model has no scope-mutation tool; scope changes always
-require a user action and are audited. `pihiena -- --help` forwards help to Pi.
+and hints), a full-height right side panel in fullscreen mode, a footer status line, working/thinking labels,
+and refreshes them after user-confirmed scope changes. The side panel shows SESSION metadata (engagement,
+scope counts, strict/private flags, model/thinking, workdir, rate limits), SCOPE TARGETS (wrapped allow/deny
+rules), and live ACTIVITY (tool calls with running/ok/error state and duration; only safe argument summaries,
+never headers or bodies). It appears when the terminal is at least 110 columns wide. Allow rules without an
+explicit `methods` list now allow any HTTP method, including `POST`/`PUT`/`PATCH`/`DELETE` (D28); scope targets
+remain default-deny and user-mutated. Pi sessions and auth live under `$HIENA_HOME/agent`; Pi's startup resource
+listing and update banners are hidden in `pihiena`. Existing engagements/scopes are reused. The model has no
+scope-mutation tool; scope changes always require a user action and are audited. `pihiena -- --help` forwards
+help to Pi.
 
 ## What Hiena adds
 
@@ -95,6 +104,11 @@ and the agent process:
 - **Credentials**: macOS Keychain profiles injected at send time; model context, logs, and audit see only names.
 - **Standalone runtime and inspector**: durable engagement conversations on Durable with configurable approval
   gates, plus a loopback read-only web inspector behind a per-run token.
+- **Knowledge on demand**: `knowledge_grabber` returns curated, source-attributed bug-hunting cards
+  (OWASP/WSTG/API/ASVS/cheat sheets/PortSwigger/PayloadsAllTheThings/HackTricks, OWASP GenAI/Agentic/Smart
+  Contract, disclosure guidance) and allowlisted live lookups for CVE.org, CWE, CAPEC, CISA KEV, OSV, and EPSS;
+  instructions tell the agent to research first and try creative/out-of-the-box hypotheses when standard checks
+  fail. Mobile, desktop, AI red-team, and Web3 execution support remain future work.
 - **Recon and bounded fuzzing**: deterministic offline endpoint extraction from captured bodies
   (`recon_endpoints`), user-owned CLI payload sets (`hiena payload`), and scope/rate-checked `fuzz_batch` replays
   that record every request and stop on cancel.
@@ -117,7 +131,7 @@ packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope,
 packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (shared schemas in src/tools.ts)
 apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, durable standalone runtime (run/chat)
 extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
-docs/hiena/                          this documentation (including recipes.md and assets/hiena-logo.svg)
+docs/hiena/                          this documentation (including recipes.md and assets/pi-hiena.svg)
 ```
 
 ## Ground rules
@@ -133,7 +147,7 @@ docs/hiena/                          this documentation (including recipes.md an
 ## Credits and license
 
 Hiena is a fork of [Pi](https://github.com/earendil-works/pi). The root [LICENSE](../../LICENSE) is MIT,
-Copyright (c) 2026 Earendil Inc. The Pi Hiena logo ([assets/hiena-logo.svg](assets/hiena-logo.svg)) is adapted
+Copyright (c) 2026 Earendil Inc. The Pi-Hiena logo ([assets/pi-hiena.svg](assets/pi-hiena.svg)) is adapted
 from Pi's logo and distributed under the same MIT license; it is Hiena fork branding, not an official Pi mark.
 
 ## Upstream baseline

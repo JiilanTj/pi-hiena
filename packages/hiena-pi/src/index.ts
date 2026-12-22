@@ -12,21 +12,28 @@ import {
 	type ToolContent,
 } from "@pi-hiena/core";
 import { Type } from "typebox";
+import { formatToolAction } from "./side-panel.ts";
 import { HIENA_INSTRUCTIONS, TOOLS } from "./tools.ts";
-import { applyHienaUi, type HienaScopeSummary, type HienaUiContext, type HienaUiState } from "./ui.ts";
+import {
+	applyHienaUi,
+	type HienaScopeSummary,
+	type HienaUiContext,
+	type HienaUiState,
+	syncHienaUiContext,
+} from "./ui.ts";
 
 async function getScopeSummary(): Promise<HienaScopeSummary> {
 	return (await controlService("scope_get", { timeoutMs: 5000 })) as unknown as HienaScopeSummary;
 }
 
-async function refreshHienaUi(ctx: HienaUiContext, state: HienaUiState): Promise<void> {
+async function refreshHienaUi(ctx: HienaUiContext, state: HienaUiState): Promise<() => void> {
 	const [scope, strict] = await Promise.allSettled([
 		getScopeSummary(),
 		controlService("strict_get", { timeoutMs: 5000 }) as Promise<{ enabled?: unknown }>,
 	]);
 	if (scope.status === "fulfilled") state.scope = scope.value;
 	if (strict.status === "fulfilled") state.strict = strict.value.enabled === true;
-	applyHienaUi(ctx, state);
+	return applyHienaUi(ctx, state);
 }
 
 async function saveScopeSpecs(specs: string[], note: string, ctx: Pick<ExtensionContext, "ui">): Promise<boolean> {
@@ -72,17 +79,60 @@ async function saveScopeSpecs(specs: string[], note: string, ctx: Pick<Extension
 
 /** Pi extension entry point. */
 export default function hiena(pi: ExtensionAPI): void {
-	const uiState: HienaUiState = {};
+	const uiState: HienaUiState = { startedAt: Date.now(), busy: false, actions: [] };
+	let requestUiRender: () => void = () => {};
 	pi.on("before_agent_start", (event) => {
 		const guidelines = event.systemPromptOptions.promptGuidelines;
 		if (guidelines !== undefined && !guidelines.includes(HIENA_INSTRUCTIONS)) guidelines.push(HIENA_INSTRUCTIONS);
 	});
 	pi.on("session_start", async (_event, ctx) => {
-		await refreshHienaUi(ctx, uiState);
+		uiState.actions = [];
+		uiState.startedAt = Date.now();
+		uiState.busy = false;
+		requestUiRender = await refreshHienaUi(ctx, uiState);
 		if (uiState.strict === true) {
 			// Strict profile: expose only Hiena tools (no built-in bash/read/write/edit/MCP tools).
 			pi.setActiveTools(TOOLS.map((tool) => tool.name));
 		}
+	});
+	pi.on("agent_start", () => {
+		uiState.busy = true;
+		requestUiRender();
+	});
+	pi.on("agent_end", () => {
+		uiState.busy = false;
+		requestUiRender();
+	});
+	pi.on("model_select", (event, ctx) => {
+		syncHienaUiContext(ctx, uiState);
+		uiState.modelProvider = event.model.provider;
+		uiState.modelId = event.model.id;
+		requestUiRender();
+	});
+	pi.on("thinking_level_select", (event) => {
+		uiState.thinkingLevel = event.level;
+		requestUiRender();
+	});
+	pi.on("tool_execution_start", (event) => {
+		const action = formatToolAction(event.toolName, event.args);
+		uiState.actions.push({
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			label: action.label,
+			summary: action.summary,
+			status: "running",
+			startedAt: Date.now(),
+		});
+		if (uiState.actions.length > 80) uiState.actions.splice(0, uiState.actions.length - 80);
+		requestUiRender();
+	});
+	pi.on("tool_execution_end", (event) => {
+		const action = uiState.actions.findLast((entry) => entry.toolCallId === event.toolCallId);
+		if (action !== undefined) {
+			action.status = event.isError ? "error" : "ok";
+			action.durationMs = event.durationMs ?? Math.max(0, Date.now() - action.startedAt);
+		}
+		requestUiRender();
 	});
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "extension" || !ctx.hasUI || event.text.startsWith("/")) {
@@ -109,7 +159,7 @@ export default function hiena(pi: ExtensionAPI): void {
 		const specs = splitScopeInput(edited);
 		if (specs.length === 0) return { action: "continue" };
 		if (await saveScopeSpecs(specs, "pi: scope from user prompt", ctx)) {
-			await refreshHienaUi(ctx, uiState);
+			requestUiRender = await refreshHienaUi(ctx, uiState);
 		}
 		return { action: "continue" };
 	});
@@ -134,7 +184,7 @@ export default function hiena(pi: ExtensionAPI): void {
 				return;
 			}
 			if (await saveScopeSpecs(splitScopeInput(trimmed), "pi: scope command", ctx)) {
-				await refreshHienaUi(ctx, uiState);
+				requestUiRender = await refreshHienaUi(ctx, uiState);
 			}
 		},
 	});

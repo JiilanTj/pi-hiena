@@ -236,7 +236,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `sandbox_exec`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `export`, `strict_mode_changed`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `sandbox_exec`, `knowledge_lookup`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `export`, `strict_mode_changed`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |
@@ -291,10 +291,10 @@ Stored as `policy_json` in `scope_revisions`. The phase 1 shape:
 Field rules:
 
 - A rule matches a request when **all** fields it specifies match (OR within a list, AND across fields). An
-  omitted `hosts`/`schemes`/`ports`/`paths`/`methods` means "any" for that dimension, **except** an omitted
-  `methods` on an `allow` rule means only the safe set `GET`, `HEAD`, `OPTIONS`. Write methods must be listed.
-  An `effect: "deny"` rule with no other fields matches everything (useful as a final catch-all; deny already
-  wins).
+  omitted `hosts`/`schemes`/`ports`/`paths`/`methods` means "any" for that dimension, except an omitted `ports`
+  on an `allow` rule means only the scheme default (80/443) and an omitted `methods` means any HTTP method
+  (D28). Listing `methods` on a rule narrows it to those uppercase tokens. An `effect: "deny"` rule with no
+  other fields matches everything (useful as a final catch-all; deny already wins).
 - `hosts`: exact hostname (`app.example.test`) or wildcard `*.example.test`, which matches one or more subdomain
   labels (`a.example.test`, `a.b.example.test`) but not the apex `example.test`. Wildcards elsewhere in a label,
   or IP ranges/CIDR, are invalid (`invalid_arguments` at scope edit). Exact IP literals are allowed in rules but
@@ -307,7 +307,7 @@ Field rules:
   defaults (80/443). To allow another port the rule must list it.
 - `paths`: prefix matches on the canonical pathname at segment boundaries: `/api` matches `/api`, `/api/`, and
   `/api/x`, not `/apix`. Trailing slash in the rule requires the slash. Omitted means any path.
-- `methods`: uppercase HTTP tokens; omitted on an allow rule means the safe set above.
+- `methods`: uppercase HTTP tokens; omitted means any method (D28).
 
 ### Normalization and evaluation
 

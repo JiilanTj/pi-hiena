@@ -17,6 +17,12 @@ import {
 import { type Engagement, getActiveEngagementId, openEngagement } from "../engagement.ts";
 import { HienaError, toHienaError } from "../errors.ts";
 import { type InspectorHandle, startInspectorServer } from "../inspector/inspector.ts";
+import {
+	createKnowledgeFetcher,
+	type KnowledgeFetcher,
+	type KnowledgeFetchRequest,
+	type KnowledgeFetchResponse,
+} from "../knowledge/fetcher.ts";
 import { LIMITS } from "../limits.ts";
 import { type HienaPaths, resolveHienaPaths } from "../paths.ts";
 import { validatePayloadItems, validatePayloadSetName } from "../payloads/payload-sets.ts";
@@ -56,6 +62,8 @@ export interface HienaServiceOptions {
 	keychainRunner?: KeychainRunner;
 	/** Overrides the container sandbox runner (tests). */
 	sandboxRunner?: SandboxRunner;
+	/** Overrides the public knowledge source fetcher (tests). */
+	knowledgeFetcher?: KnowledgeFetcher;
 }
 
 /** Context for one tool call. */
@@ -98,10 +106,17 @@ export class HienaService {
 	private extensionBridge: ExtensionBridge | null = null;
 	private limiter: RateLimiter | null = null;
 	private limiterLimitsKey = "";
+	private readonly knowledgeFetcher: KnowledgeFetcher;
 
 	constructor(options: HienaServiceOptions = {}) {
 		this.options = options;
 		this.paths = options.paths ?? resolveHienaPaths();
+		this.knowledgeFetcher = options.knowledgeFetcher ?? createKnowledgeFetcher({ resolveHost: options.resolveHost });
+	}
+
+	/** Fetches one allowlisted public knowledge source response (used by knowledge_grabber). */
+	async fetchKnowledge(request: KnowledgeFetchRequest): Promise<KnowledgeFetchResponse> {
+		return await this.knowledgeFetcher(request);
 	}
 
 	/** The current engagement; throws engagement_missing when none is active. */

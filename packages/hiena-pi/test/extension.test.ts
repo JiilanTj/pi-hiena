@@ -54,7 +54,8 @@ describe("hiena-pi extension", () => {
 		const fake = fakeExtensionApi();
 		hiena(fake.pi);
 		expect([...fake.tools.keys()].sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
-		expect(fake.tools.size).toBe(30);
+		expect(fake.tools.size).toBe(31);
+		expect(fake.tools.has("knowledge_grabber")).toBe(true);
 		for (const spec of TOOLS) {
 			const registered = fake.tools.get(spec.name);
 			expect(registered?.parameters, spec.name).toBeDefined();
@@ -70,6 +71,8 @@ describe("hiena-pi extension", () => {
 			systemPromptOptions: { promptGuidelines: guidelines },
 		});
 		expect(guidelines.join("\n")).toContain("Hiena enforces engagement scope");
+		expect(guidelines.join("\n")).toContain("knowledge_grabber");
+		expect(guidelines.join("\n")).toContain("creatively");
 	});
 
 	it("forwards tool calls to the service and returns structured content or errors", async () => {
@@ -232,6 +235,7 @@ describe("hiena-pi extension", () => {
 		hiena(fake.pi);
 		const ui = {
 			setHeader: vi.fn(),
+			setSidePanel: vi.fn(),
 			setStatus: vi.fn(),
 			setTitle: vi.fn(),
 			setWorkingMessage: vi.fn(),
@@ -260,9 +264,13 @@ describe("hiena-pi extension", () => {
 			theme: unknown,
 		) => { render(width: number): string[] };
 		const initialHeader = headerFactory({}, fakeTheme).render(80).join("\n");
-		expect(initialHeader).toContain("HIENA");
+		expect(initialHeader).toContain("PI HIENA");
+		expect(initialHeader).toContain("▀");
 		expect(initialHeader).toContain("engagement ui-test");
 		expect(initialHeader).toContain("Scope kosong");
+		const compactHeader = headerFactory({}, fakeTheme).render(20).join("\n");
+		expect(compactHeader).toContain("PI HIENA");
+		expect(compactHeader).not.toContain("▀");
 
 		const command = fake.commands.get("hiena-scope");
 		await command?.handler("example.com\n*.example.com", ctx);
@@ -275,5 +283,97 @@ describe("hiena-pi extension", () => {
 		const updatedHeader = updatedHeaderFactory({}, fakeTheme).render(80).join("\n");
 		expect(updatedHeader).toContain("2 allow");
 		expect(updatedHeader).not.toContain("Scope kosong");
+	});
+
+	it("renders the side panel with session info, scope rules, and live tool activity", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-pi-panel-"));
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "panel-test");
+		const service = new HienaService({ paths });
+		const server = await startServiceServer(service, paths);
+		cleanup.push(async () => {
+			await server.close();
+			rmSync(dir, { recursive: true, force: true });
+		});
+		const fake = fakeExtensionApi();
+		hiena(fake.pi);
+		const fakeTheme = { fg: (_token: string, text: string) => text, bold: (text: string) => text };
+		const fakeTui = { terminal: { rows: 36 }, requestRender: vi.fn() };
+		let panel: { render(width: number): string[] } | undefined;
+		const ui = {
+			setHeader: vi.fn(),
+			setSidePanel: vi.fn((factory: unknown) => {
+				if (typeof factory === "function") {
+					panel = (factory as (tui: unknown, theme: unknown) => { render(width: number): string[] })(
+						fakeTui,
+						fakeTheme,
+					);
+				}
+			}),
+			setStatus: vi.fn(),
+			setTitle: vi.fn(),
+			setWorkingMessage: vi.fn(),
+			setHiddenThinkingLabel: vi.fn(),
+			editor: vi.fn(async () => undefined),
+			confirm: vi.fn(async () => false),
+			notify: vi.fn(),
+		};
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: "/tmp/project-alpha",
+			model: { provider: "openai-codex", id: "gpt-6.1-sol" },
+			thinkingLevel: "medium",
+			sessionManager: { getSessionId: () => "sess-12345678" },
+			ui,
+		};
+		const sessionHandler = (fake.handlers.get("session_start") ?? [])[0] as (
+			event: unknown,
+			ctx: unknown,
+		) => Promise<void>;
+		await sessionHandler({ type: "session_start", reason: "startup" }, ctx);
+		expect(panel).toBeDefined();
+		const first = panel?.render(44).join("\n") ?? "";
+		expect(first).toContain("PI HIENA");
+		expect(first).toContain("panel-test");
+		expect(first).toContain("SCOPE");
+		expect(first).toContain("Scope kosong");
+		expect(first).toContain("openai-codex/gpt-6.1-sol");
+		expect(first).toContain("/tmp/project-alpha");
+
+		const startHandler = (fake.handlers.get("tool_execution_start") ?? [])[0] as (
+			event: unknown,
+			ctx: unknown,
+		) => void;
+		const endHandler = (fake.handlers.get("tool_execution_end") ?? [])[0] as (event: unknown, ctx: unknown) => void;
+		startHandler(
+			{
+				type: "tool_execution_start",
+				toolCallId: "call-1",
+				toolName: "http_send",
+				args: { method: "POST", url: "https://example.com/api/x", headers: [["Authorization", "secret-token"]] },
+			},
+			ctx,
+		);
+		endHandler(
+			{ type: "tool_execution_end", toolCallId: "call-1", toolName: "http_send", isError: false, durationMs: 42 },
+			ctx,
+		);
+		expect(fakeTui.requestRender).toHaveBeenCalled();
+		const afterTool = panel?.render(44).join("\n") ?? "";
+		expect(afterTool).toContain("✓");
+		expect(afterTool).toContain("POST");
+		expect(afterTool).toContain("example.com/api/x");
+		expect(afterTool).toContain("42ms");
+		expect(afterTool).not.toContain("secret-token");
+
+		const command = fake.commands.get("hiena-scope");
+		await command?.handler("example.com", ctx);
+		const afterScope = panel?.render(44).join("\n") ?? "";
+		expect(afterScope).toContain("ALLOW");
+		expect(afterScope).toContain("ANY");
+		expect(afterScope).toContain("example.com");
 	});
 });

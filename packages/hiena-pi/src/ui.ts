@@ -1,29 +1,68 @@
-// Hiena TUI branding: custom header, footer status, title, and working labels for the Pi extension.
+// Hiena TUI branding: custom header, right side panel, footer status, title, and working labels.
 
 import { basename } from "node:path";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { HIENA_LOGO_ANSI_LINES } from "./logo.ts";
+import { HienaSidePanel } from "./side-panel.ts";
+
+export interface HienaScopeRule {
+	effect: string;
+	hosts?: string[];
+	schemes?: string[];
+	ports?: number[];
+	paths?: string[];
+	methods?: string[];
+}
 
 export interface HienaScopeSummary {
 	engagement?: { id: string; name: string };
 	revision: number;
 	policy: {
-		rules: Array<{ effect: string }>;
+		rules: HienaScopeRule[];
 		network: { allowPrivateAddresses: boolean };
+		limits?: {
+			requestsPerSecond: number;
+			perHostPerSecond: number;
+			maxConcurrent: number;
+		};
 	};
+}
+
+export type HienaActionStatus = "running" | "ok" | "error";
+
+export interface HienaToolAction {
+	toolCallId: string;
+	toolName: string;
+	label: string;
+	summary: string;
+	status: HienaActionStatus;
+	startedAt: number;
+	durationMs?: number;
 }
 
 export interface HienaUiState {
 	scope?: HienaScopeSummary;
 	strict?: boolean;
+	cwd?: string;
+	modelProvider?: string;
+	modelId?: string;
+	thinkingLevel?: string;
+	sessionId?: string;
+	startedAt: number;
+	busy: boolean;
+	actions: HienaToolAction[];
 }
 
 export interface HienaUiContext {
 	hasUI: boolean;
 	mode: ExtensionContext["mode"];
 	cwd: string;
+	model?: ExtensionContext["model"];
+	thinkingLevel?: ExtensionContext["thinkingLevel"];
+	sessionManager?: Pick<ExtensionContext["sessionManager"], "getSessionId">;
 	ui: Pick<
 		ExtensionContext["ui"],
-		"setHeader" | "setStatus" | "setTitle" | "setWorkingMessage" | "setHiddenThinkingLabel"
+		"setHeader" | "setSidePanel" | "setStatus" | "setTitle" | "setWorkingMessage" | "setHiddenThinkingLabel"
 	>;
 }
 
@@ -41,12 +80,18 @@ function shorten(value: string, max: number): string {
 	return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
 }
 
+/** Copies model/session metadata from the live extension context into the panel state. */
+export function syncHienaUiContext(ctx: HienaUiContext, state: HienaUiState): void {
+	state.cwd = ctx.cwd;
+	state.modelProvider = ctx.model?.provider;
+	state.modelId = ctx.model?.id;
+	state.thinkingLevel = ctx.thinkingLevel;
+	state.sessionId = ctx.sessionManager?.getSessionId?.();
+}
+
 /** Renders the Hiena startup header lines. Pure so the component re-renders against the live theme. */
 export function formatHienaHeaderLines(theme: Theme, state: HienaUiState): string[] {
-	const mark = `${theme.fg("accent", "▚")}${theme.fg("warning", "▚")}`;
-	const lines = [
-		` ${mark} ${theme.bold(theme.fg("accent", "HIENA"))} ${theme.fg("muted", "scoped bug-hunting harness")}`,
-	];
+	const lines = [` ${theme.bold(theme.fg("accent", "PI HIENA"))} ${theme.fg("muted", "scoped bug-hunting harness")}`];
 	const scope = state.scope;
 	if (scope === undefined) {
 		lines.push(` ${theme.fg("dim", "menghubungkan ke Hiena service...")}`);
@@ -108,17 +153,29 @@ export class HienaHeader {
 		// No resources.
 	}
 
-	render(_width: number): string[] {
-		return formatHienaHeaderLines(this.theme, this.state);
+	render(width: number): string[] {
+		const textLines = formatHienaHeaderLines(this.theme, this.state);
+		if (width < 28) return textLines;
+		return [...HIENA_LOGO_ANSI_LINES.map((line) => ` ${line}`), ...textLines];
 	}
 }
 
-/** Applies Hiena branding and status to an interactive Pi session; no-op outside TUI mode. */
-export function applyHienaUi(ctx: HienaUiContext, state: HienaUiState): void {
-	if (!ctx.hasUI || ctx.mode !== "tui") return;
+/**
+ * Applies Hiena branding and status to an interactive Pi session; no-op outside TUI mode.
+ * Returns a callback that requests a repaint after the extension updates state.
+ */
+export function applyHienaUi(ctx: HienaUiContext, state: HienaUiState): () => void {
+	if (!ctx.hasUI || ctx.mode !== "tui") return () => {};
+	syncHienaUiContext(ctx, state);
 	ctx.ui.setHeader((_tui, theme) => new HienaHeader(theme, state));
+	let requestRender = () => {};
+	ctx.ui.setSidePanel((tui, theme) => {
+		requestRender = () => tui.requestRender();
+		return new HienaSidePanel(theme, state, () => tui.terminal.rows);
+	});
 	ctx.ui.setStatus("hiena", formatHienaFooterStatus(state));
 	ctx.ui.setTitle(`Hiena - ${basename(ctx.cwd)}`);
 	ctx.ui.setWorkingMessage("Hiena bekerja... (esc untuk berhenti)");
 	ctx.ui.setHiddenThinkingLabel("Hiena berpikir...");
+	return () => requestRender();
 }

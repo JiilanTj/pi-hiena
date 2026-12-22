@@ -1,6 +1,6 @@
 <p align="center">
   <a href="docs/hiena/README.md">
-    <img alt="Pi Hiena logo" src="docs/hiena/assets/hiena-logo.svg" width="128">
+    <img alt="Pi-Hiena logo" src="docs/hiena/assets/pi-hiena.svg" width="128">
   </a>
 </p>
 <p align="center">
@@ -211,8 +211,8 @@ I regularly publish my own `pi-mono` work sessions here:
 
 MIT
 
-Hiena is a fork of Pi (MIT, Copyright (c) 2026 Earendil Inc.). The Pi Hiena logo in
-[`docs/hiena/assets/hiena-logo.svg`](docs/hiena/assets/hiena-logo.svg) is adapted from Pi's logo and distributed
+Hiena is a fork of Pi (MIT, Copyright (c) 2026 Earendil Inc.). The Pi-Hiena logo in
+[`docs/hiena/assets/pi-hiena.svg`](docs/hiena/assets/pi-hiena.svg) is adapted from Pi's logo and distributed
 under the same MIT license.
 
 ### Forks and the Google AI Ultra plan sign-in

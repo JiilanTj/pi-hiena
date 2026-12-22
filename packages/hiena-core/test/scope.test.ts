@@ -139,19 +139,21 @@ describe("policy evaluation", () => {
 		});
 	});
 
-	it("defaults allow rules to safe methods and default ports, and denies write methods unless listed", () => {
+	it("defaults allow rules to any method and scheme-default ports, and honors explicit method lists", () => {
 		const policy = policyWith([{ effect: "allow", hosts: ["app.example.test"], paths: ["/"] }]);
 		const base = { scheme: "https" as const, host: "app.example.test", pathname: "/x" };
-		expect(evaluatePolicy(policy, { ...base, port: 443, method: "GET" }).kind).toBe("allowed");
-		expect(evaluatePolicy(policy, { ...base, port: 443, method: "HEAD" }).kind).toBe("allowed");
-		expect(evaluatePolicy(policy, { ...base, port: 443, method: "OPTIONS" }).kind).toBe("allowed");
-		expect(evaluatePolicy(policy, { ...base, port: 443, method: "POST" })).toMatchObject({
-			kind: "denied",
-			reason: "method_not_allowed",
-		});
+		for (const method of ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]) {
+			expect(evaluatePolicy(policy, { ...base, port: 443, method }).kind, method).toBe("allowed");
+		}
 		expect(evaluatePolicy(policy, { ...base, port: 8443, method: "GET" })).toMatchObject({
 			kind: "denied",
 			reason: "port_not_allowed",
+		});
+		const restricted = policyWith([{ effect: "allow", hosts: ["app.example.test"], paths: ["/"], methods: ["GET"] }]);
+		expect(evaluatePolicy(restricted, { ...base, port: 443, method: "GET" }).kind).toBe("allowed");
+		expect(evaluatePolicy(restricted, { ...base, port: 443, method: "POST" })).toMatchObject({
+			kind: "denied",
+			reason: "method_not_allowed",
 		});
 	});
 

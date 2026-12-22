@@ -380,6 +380,11 @@ CLI, audited with actor `user`.
   `finding_verify` should be preferred over hand-rolled verification loops. Phase 4 adds runnable recipes in
   [recipes.md](recipes.md) (`recon_endpoints` then probe, bounded `fuzz_batch`), executed offline by the test
   suite against a local fixture server.
+- Research tool: `knowledge_grabber` searches a bounded curated knowledge library (source-attributed OWASP,
+  WSTG/API/ASVS/cheat sheets, CWE/CAPEC mapping, disclosure guidance, and bug-class cards including creative
+  checks) and can query allowlisted public CVE.org/CWE/CAPEC/KEV/OSV/EPSS endpoints with no caller-supplied URL,
+  public-DNS-only checks, bounded responses, and `tool_call`/`knowledge_lookup` audit. Pi and Durable
+  instructions direct the agent to research first and think creatively when standard checks fail (D30).
 
 ## 10. Agent runtime and orchestration
 

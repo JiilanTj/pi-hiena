@@ -4,6 +4,7 @@ import type { WaitForSpec } from "../browser/controller.ts";
 import { diffFlows, diffInputFromFlow, type FlowDiff } from "../diff.ts";
 import { HienaError, toHienaError } from "../errors.ts";
 import { type HopCheck, sendGuardedRequest } from "../http/client.ts";
+import { grabKnowledge, parseKnowledgeGrabInput } from "../knowledge/grab.ts";
 import { clampLimit, LIMITS } from "../limits.ts";
 import { engagementPaths, ensureDirectory0700 } from "../paths.ts";
 import { validatePayloadSetName } from "../payloads/payload-sets.ts";
@@ -78,6 +79,8 @@ export async function dispatchToolHandler(
 	switch (tool) {
 		case "scope_status":
 			return handleScopeStatus(service, rawArgs);
+		case "knowledge_grabber":
+			return await handleKnowledgeGrabber(service, rawArgs, context);
 		case "browser_open":
 			return handleBrowserOpen(service, rawArgs, context);
 		case "browser_tabs":
@@ -160,6 +163,30 @@ function handleScopeStatus(service: HienaService, rawArgs: unknown): ToolResult 
 			redaction: policy.redaction,
 		},
 	});
+}
+
+async function handleKnowledgeGrabber(
+	service: HienaService,
+	rawArgs: unknown,
+	context: ToolCallContext,
+): Promise<ToolResult> {
+	const input = parseKnowledgeGrabInput(rawArgs);
+	const result = await grabKnowledge(input, {
+		fetcher: (request) => service.fetchKnowledge(request),
+		...(context.signal === undefined ? {} : { signal: context.signal }),
+	});
+	service.audit("agent", "knowledge_lookup", {
+		decision: "ok",
+		scopeRevision: service.engagement().currentScope().revision,
+		detail: {
+			source: result.source,
+			mode: result.mode,
+			results: result.results.length,
+			...(input.query === undefined ? {} : { query: input.query.slice(0, 120) }),
+			...(input.id === undefined ? {} : { id: input.id.slice(0, 80) }),
+		},
+	});
+	return jsonResult(result);
 }
 
 // ---------------------------------------------------------------------------

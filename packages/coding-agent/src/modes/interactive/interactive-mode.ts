@@ -727,6 +727,10 @@ export class InteractiveMode {
 	// Custom header from extension (undefined = use built-in header)
 	private customHeader: (Component & { dispose?(): void }) | undefined = undefined;
 
+	// Right-hand side panel from extension (fullscreen mode only; undefined = hidden)
+	private extensionSidePanel: (Component & { dispose?(): void }) | undefined = undefined;
+	private sidePanelContainer!: Container;
+
 	private options: InteractiveModeOptions;
 	private readonly onRightClickPaste = (): void => {
 		void this.handleRightClickPaste();
@@ -792,6 +796,7 @@ export class InteractiveMode {
 		this.statusContainer = new Container();
 		this.widgetContainerAbove = new Container();
 		this.widgetContainerBelow = new Container();
+		this.sidePanelContainer = new Container();
 		this.keybindings = KeybindingsManager.create();
 		setKeybindings(this.keybindings);
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
@@ -1133,6 +1138,8 @@ export class InteractiveMode {
 			editor: this.editorContainer,
 			widgetsBelow: this.widgetContainerBelow,
 			footer: this.footerContainer,
+			sidebar: this.sidePanelContainer,
+			sidebarVisible: () => this.extensionSidePanel !== undefined,
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
@@ -2703,7 +2710,23 @@ export class InteractiveMode {
 		}
 		this.extensionWidgetsAbove.clear();
 		this.extensionWidgetsBelow.clear();
+		if (this.extensionSidePanel?.dispose) this.extensionSidePanel.dispose();
+		this.extensionSidePanel = undefined;
+		this.sidePanelContainer.clear();
 		this.renderWidgets();
+	}
+
+	private setExtensionSidePanel(
+		factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined,
+	): void {
+		if (this.extensionSidePanel?.dispose) this.extensionSidePanel.dispose();
+		this.extensionSidePanel = undefined;
+		this.sidePanelContainer.clear();
+		if (factory) {
+			this.extensionSidePanel = factory(this.ui, theme);
+			this.sidePanelContainer.addChild(this.extensionSidePanel);
+		}
+		this.ui.requestRender();
 	}
 
 	private resetExtensionUI(): void {
@@ -2907,6 +2930,7 @@ export class InteractiveMode {
 			setWidget: (key, content, options) => this.setExtensionWidget(key, content, options),
 			setFooter: (factory) => this.setExtensionFooter(factory),
 			setHeader: (factory) => this.setExtensionHeader(factory),
+			setSidePanel: (factory) => this.setExtensionSidePanel(factory),
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => {

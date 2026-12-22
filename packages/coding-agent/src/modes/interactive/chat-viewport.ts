@@ -1,4 +1,8 @@
-import { type Component, ScrollView, type ScrollViewScrollbar, VStack } from "@earendil-works/pi-tui";
+import { type Component, HStack, ScrollView, type ScrollViewScrollbar, VStack } from "@earendil-works/pi-tui";
+
+/** Fixed width and minimum terminal width for the optional right-hand side panel. */
+export const SIDE_PANEL_WIDTH = 44;
+export const SIDE_PANEL_MIN_TERMINAL_WIDTH = 110;
 
 export interface ChatViewportOptions {
 	readonly document: Component;
@@ -8,6 +12,9 @@ export interface ChatViewportOptions {
 	readonly footer: Component;
 	readonly widgetsAbove?: Component;
 	readonly widgetsBelow?: Component;
+	readonly sidebar?: Component;
+	readonly sidebarVisible?: () => boolean;
+	readonly sidebarWidth?: number;
 	readonly scrollbar?: ScrollViewScrollbar;
 	readonly scrollbarTrackStyle?: (text: string) => string;
 	readonly scrollbarThumbStyle?: (text: string) => string;
@@ -36,11 +43,28 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		...(options.widgetsBelow === undefined ? [] : [{ component: options.widgetsBelow, shrink: 1, minSize: 0 }]),
 		{ component: options.footer, shrink: 1, minSize: 0 },
 	]);
+	const main = new VStack([
+		{ component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+		{ component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+	]);
+	if (options.sidebar === undefined) return { transcript, root: main };
+	const sidebarWidth = options.sidebarWidth ?? SIDE_PANEL_WIDTH;
 	return {
 		transcript,
-		root: new VStack([
-			{ component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-			{ component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+		root: new HStack([
+			{ component: main, basis: 0, grow: 1, shrink: 1, minSize: 20 },
+			{
+				component: options.sidebar,
+				basis: sidebarWidth,
+				grow: 0,
+				shrink: 0,
+				minSize: sidebarWidth,
+				maxSize: sidebarWidth,
+				visible: (viewport) =>
+					(options.sidebarVisible?.() ?? true) &&
+					viewport.width >= SIDE_PANEL_MIN_TERMINAL_WIDTH &&
+					viewport.width > sidebarWidth + 40,
+			},
 		]),
 	};
 }

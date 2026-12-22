@@ -63,12 +63,13 @@ The model must not be able to widen its own authorization.
 **Decision:** Scope is a versioned policy of host/scheme/port/path/method matchers (no regex), deny-wins,
 default-deny, with rate/concurrency limits and private-address blocking. Every active action checks scope in
 the service, including each redirect hop and the resolved address; DNS is resolved before connect and pinned for
-that attempt. Safe methods (`GET`, `HEAD`, `OPTIONS`) are the default method set; state-changing methods must be
-explicitly listed by the user. Scope changes are CLI-only and audited; tools can only read `scope_status`.
+that attempt. Method defaults were later changed by D28: allow rules that omit `methods` now match any HTTP
+method unless the rule lists methods explicitly. Scope changes are CLI-only and audited; tools can only read `scope_status`.
 Blocked actions send nothing and are audited.
 
 **Consequences:** scope is an authorization boundary for Hiena-mediated actions, not an OS firewall; shell/bash
-tools remain outside it until phase 6. Users must configure write methods deliberately.
+tools remain outside it until phase 6. Users can still restrict methods explicitly; D28 changed the omitted-method
+default to any method at the user's request.
 
 ## D5 — Browser: dedicated Chrome profile over CDP pipe; personal Chrome via MV3 extension
 
@@ -456,7 +457,7 @@ unsandboxed bash/file tools. macOS has no supported `sandbox-exec` isolation gua
 separate container/VM boundary; on macOS the practical local runner is a container runtime.
 
 **Decision:** Add a local container sandbox runner (`packages/hiena-core/src/sandbox/runner.ts`) invoked by the
-model tool `sandbox_exec` (shared tool catalog; 30 tools). The runner uses the user-installed `docker` CLI
+model tool `sandbox_exec` (shared tool catalog; 31 tools after `knowledge_grabber`). The runner uses the user-installed `docker` CLI
 (override `HIENA_CONTAINER_RUNTIME`) with a locally available image (default `alpine:3.20`, override
 `HIENA_SANDBOX_IMAGE`) and `--pull=never` so it never pulls images from the network. Each command runs as
 `sh -lc <command>` inside a fresh container with: `--network none` (no egress at all; the canary listener test
@@ -567,22 +568,100 @@ sessions and auth live under `$HIENA_HOME/agent`; legacy `~/.pi` is read only fo
 target files and can be deleted safely afterwards. Direct `pi` invocations keep upstream behavior except the
 package-update check honors `PI_SKIP_VERSION_CHECK` and `APP_TITLE` honors `PI_APP_TITLE`.
 
-## D27 — Pi Hiena logo adapted from Pi's MIT-licensed mark
+## D27 — Pi-Hiena logo derived from Pi's MIT-licensed mark
 
 **Status:** accepted (2026-12-23).
 
-**Context:** The fork README still hotlinked Pi's logo (`https://pi.dev/logo-auto.svg`) and used upstream Pi
-badges. The user asked to adapt the original Pi logo (`apps/p4-mac/App/AppIcon.icon/Assets/pi-logo.svg`) into a
-Hiena-specific logo for the README. The repository LICENSE is MIT (Copyright (c) 2026 Earendil Inc.) with no
-separate trademark policy file.
+**Context:** The fork README hotlinked Pi's logo (`https://pi.dev/logo-auto.svg`) and used upstream Pi badges.
+The user supplied a custom `pi-hiena.svg` combining the Pi mark (blue/coral/yellow) with a hyena head and a
+`Pi-Hiena` wordmark on a dark rounded square, and asked to use it for the README and TUI. The repository LICENSE
+is MIT (Copyright (c) 2026 Earendil Inc.) with no separate trademark policy file.
 
-**Decision:** Add `docs/hiena/assets/hiena-logo.svg`: a 5x5 pixel-block H based on the Pi logo's block geometry
-and three-color palette (blue, rust/coral, amber), reconfigured as a piecewise H with a transparent background.
-Use it in the root README and `docs/hiena/README.md`; replace the remote Pi logo and upstream badges in the root
-README header with Hiena logo/docs links and an upstream Pi link; keep the upstream package READMEs untouched.
+**Decision:** Copy the user-provided SVG to `docs/hiena/assets/pi-hiena.svg`, use it in the root README and
+`docs/hiena/README.md`, replace the remote Pi logo and upstream badges in the root README header with the logo,
+Hiena docs links, and an upstream Pi link, and keep upstream package READMEs untouched. The TUI header renders
+the Pi-Hiena emblem as truecolor half-block ANSI art (`packages/hiena-pi/src/logo.ts`, 24×8 cells, sampled from
+the SVG) above the `PI HIENA` brand/scope lines; terminals narrower than 28 columns get the text header only.
 Keep the root MIT `LICENSE` and add explicit attribution in the READMEs and here: the logo is adapted from Pi's
 logo under MIT, Copyright (c) 2026 Earendil Inc., and is Hiena fork branding rather than an official Pi mark.
-The launcher/TUI branding (D26) remains unchanged.
 
-**Consequences:** the fork README no longer depends on pi.dev's logo asset; the adapted logo stays traceable to
-the MIT-licensed Pi mark with attribution; anyone redistributing the asset must retain the MIT notice.
+**Consequences:** the fork README and TUI no longer depend on pi.dev's logo asset or terminal image protocols;
+the adapted logo stays traceable to the MIT-licensed Pi mark with attribution; anyone redistributing the asset
+must retain the MIT notice.
+
+## D28 — Allow-all methods by default for allow rules (user override)
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The user asked for actions to be "always allowed" after learning that allow rules without
+`methods` matched only `GET`, `HEAD`, and `OPTIONS`. Requiring an explicit `--method` list in the CLI made
+`POST`/`PUT`/`PATCH`/`DELETE` testing cumbersome from `pihiena` and `/hiena-scope`.
+
+**Decision:** Supersede the D4/security.md method-default rule: an `allow` rule that omits `methods` now
+matches any HTTP method (shown as `ANY` in the TUI side panel). Explicit `methods` lists still narrow a rule;
+deny rules still win; target matching remains default-deny and user-mutated; private-address blocking, redirect
+re-checks, rate limits, audit, and the no-model-scope-tool rule are unchanged. `pihiena --scope`,
+`/hiena-scope`, and first-prompt scope onboarding inherit allow-all methods because they emit rules without a
+`methods` filter.
+
+**Consequences:** users can run `POST`/`DELETE`/etc. against any in-scope host without extra CLI flags, at the
+accepted risk that a prompt-injected model can take state-changing actions the scope allows. Users who want
+read-only behavior must list explicit methods (`hiena scope add --method GET`, or `scope set --file`).
+
+## D29 — Fullscreen right side panel for session, scope, and live tool activity
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The user wants the Hiena TUI to visualize what the agent is doing and summarize the active session
+and scope in a right-hand side panel, while keeping upstream Pi layout changes minimal.
+
+**Decision:** Add `ExtensionUIContext.setSidePanel(factory | undefined)` and wire it through `ExtensionRunner`,
+RPC/no-op contexts, and `InteractiveMode`; `setSidePanel` is cleaned up by `resetExtensionUI` like other
+extension UI. In fullscreen mode, `createChatViewport` wraps the existing transcript/dock column in a horizontal
+stack with a fixed 44-column right sidebar, visible when the terminal is at least 110 columns wide and a side
+panel is registered; regular/RPC modes ignore it. `@pi-hiena/pi` registers `HienaSidePanel`
+(`packages/hiena-pi/src/side-panel.ts`) with SESSION (engagement, revision/counts, strict/private, model/thinking,
+workdir, limits), SCOPE TARGETS (wrapped allow/deny rules; omitted methods shown as `ANY`), and ACTIVITY
+(newest-first tool calls collected from `tool_execution_start`/`tool_execution_end`, with running/ok/error
+symbols, labels like GET/BROWSER/RECON, safe argument summaries, and durations). State refreshes on
+`session_start`, scope changes, `agent_start`/`agent_end`, model/thinking selection, and tool events. Panel
+summaries never render headers, bodies, auth values, or credentials; tests assert a secret header value never
+appears.
+
+**Consequences:** `pihiena` gets a live Hiena side panel in fullscreen terminals; users on narrower terminals or
+`--tui-mode regular` keep the existing single-column layout and header/status branding; the extension UI gains a
+reusable side-panel hook for other extensions.
+
+## D30 — knowledge_grabber: curated research cards and allowlisted live knowledge sources
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The user wants the agent to research bug classes before testing (for example "how do I test XSS,
+including out-of-the-box variants?") using OWASP, CVE.org, CWE/CAPEC, KEV/EPSS/OSV, MITRE ATLAS/NIST, OWASP
+GenAI/Smart Contract, PortSwigger, HackTricks, PayloadsAllTheThings, and disclosure guidance, without adding
+Mobile/Desktop/AI-red-team/Web3 execution tools or lab benchmarks yet.
+
+**Decision:** Add model tool `knowledge_grabber` backed by `packages/hiena-core/src/knowledge/`:
+- A bounded offline library (`library.ts`) of source-attributed cards covering methodology, OWASP Top 10
+  2025/API 2023/WSTG/ASVS, CWE Top 25 2026, disclosure, web/API bug classes (XSS, SQLi/NoSQLi, SSRF, IDOR/BOLA,
+  BFLA, auth/session/JWT/OAuth/CSRF/CORS/XXE/SSTI/command/path/upload/deserialization/smuggling/cache/host/race/
+  business-logic/GraphQL/gRPC-WebSocket/supply-chain/misconfig), plus reference cards for LLM/Agentic/Smart
+  Contract/MASVS/Electron-Tauri sources. Cards include actionable checks, creative angles, CWE/related links and
+  source URLs; no lab benchmarks or domain execution tools are added.
+- Allowlisted live lookups (`fetcher.ts`, `grab.ts`) for structured public sources only: CVE.org CVE Services
+  API (`cveawg.mitre.org/api/cve/CVE-...`), CWE/CAPEC MITRE definition pages, CISA KEV JSON, OSV
+  (`api.osv.dev/v1/vulns/...` and `/v1/query`), and FIRST EPSS (`api.first.org/data/v1/epss`). There is no
+  caller-supplied URL field; the fixed endpoint allowlist is checked on every hop, HTTPS only, DNS is resolved
+  and private/reserved addresses are rejected, and requests use bounded timeouts/body caps and the service's
+  cancellation signal. Results are bounded summaries/links, not raw pages.
+- Every call is audited as `tool_call` plus a `knowledge_lookup` event (source/mode/result count; query/id
+  truncated). The tool is read-only and adds no scope/engagement mutation capability. `knowledge_grabber` is
+  available to the lead and all subagent roles (`READ_TOOL_NAMES`).
+- Update Pi extension instructions and standalone Durable instructions/roles to: research relevant knowledge
+  first (or when stuck), turn checks into hypotheses, think creatively/out of the box (vary context, encoding,
+  parser, actor, state transition, protocol/cache layer, or chain components when standard checks fail), stay in
+  scope, and validate with evidence. Mobile/Desktop/AI-red-team/Web3 execution support remains future work.
+
+**Consequences:** agents can pull focused guidance and live CVE/CWE/CAPEC/KEV/OSV/EPSS context on demand while
+offline/curated cards still work without network; live endpoints are allowlisted and bounded so the tool cannot
+become arbitrary SSRF or exfiltrate target data; docs record the source coverage and limits.

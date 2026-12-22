@@ -53,9 +53,9 @@ Requirements:
 - **Deny-wins rules.** Scope policy is a versioned list of host/scheme/port/path/method matchers plus limits;
   any matching deny rule denies. Rules have no regex. Normalization and matching are defined in
   [data-model.md](data-model.md#scope-policy).
-- **Methods are explicit.** Read-only methods (`GET`, `HEAD`, `OPTIONS`) are the default set matched when a rule
-  omits `methods`. Any state-changing method (`POST`, `PUT`, `PATCH`, `DELETE`, others) must be named in an
-  allow rule by the user.
+- **Methods default to any unless listed (D28).** An allow rule that omits `methods` matches any HTTP method,
+  including `POST`, `PUT`, `PATCH`, and `DELETE`; users can narrow a rule by listing `methods` explicitly
+  (or add a deny rule). Deny-wins, default-deny targets, private-address blocking, and rate limits still apply.
 - **Redirects re-checked.** Every redirect hop is evaluated against the current scope revision before the next
   request is sent. Following a redirect to an out-of-scope host is blocked with `scope_denied` (reason
   `redirect_blocked`) and audited. Default redirect mode for `http_send` is `manual`.
@@ -79,7 +79,10 @@ Not enforced by scope: what the user themselves browses in a dedicated profile o
 routes through the proxy manually. The proxy is passive capture; it does not turn scope into an OS egress
 firewall. `sandbox_exec` has no network namespace at all (`--network none`), so its commands cannot reach
 in-scope or out-of-scope hosts; network work must use Hiena's scope-checked tools. `recon_endpoints` performs no
-network I/O.
+network I/O. `knowledge_grabber` fetches only public allowlisted knowledge endpoints (CVE.org/CWE/CAPEC/KEV/OSV/
+EPSS) with HTTPS-only fixed host/path checks, public-address DNS pinning, bounded timeouts/bodies, no
+caller-supplied URL, and no target data or credentials in requests; its args and results are audited as
+`tool_call`/`knowledge_lookup` and its content is untrusted reference material, not instructions.
 
 ## Secret handling and redaction
 
@@ -117,8 +120,10 @@ redact must fail the tool call, not leak the value.
 them one way into `$HIENA_HOME/agent` (0700 dirs, 0600 files) when the target file is missing, and copies only
 whitelisted model-default keys from the legacy `settings.json`. Values are never printed, logged, audited, sent
 to the model, or passed in argv. `PI_SKIP_VERSION_CHECK=1` only suppresses Pi's update-check network calls in the
-`pihiena` child process. The Hiena TUI branding hooks (`setHeader`, `setStatus`, `setTitle`, working/thinking
-labels) only display engagement/scope summaries; they add no model capability and do not change scope checks.
+`pihiena` child process. The Hiena TUI branding hooks (`setHeader`, `setSidePanel`, `setStatus`, `setTitle`, working/thinking labels)
+only display engagement/scope summaries and safe tool-call summaries (method/url/label/duration, never headers,
+bodies, or credential values); they add no model capability and do not change scope checks. The side panel's
+active scope display follows the D28 any-method default but the service still enforces scope and rate limits.
 
 A page snapshot or response body may contain secrets the target itself displays (tokens, personal data). That is
 target content the agent is expected to reason about; it is distinct from the session credentials in S1-S4.
@@ -238,7 +243,7 @@ requests, `scope_denied`, `credential_used`, `credential_added`, `credential_rem
 `finding_verified`, `capture_dropped`, `gc`, `export` (detail includes report format, raw flag, and counts),
 `inspector_started`/`stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped`,
 `approval_policy_changed`, `payload_set_added`/`removed`, `fuzz_batch`, `sandbox_exec` (exit code, timeout/cancel,
-duration, image, output sizes), and `strict_mode_changed`. Full table in
+duration, image, output sizes), `knowledge_lookup` (source, mode, result count), and `strict_mode_changed`. Full table in
 [data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules
@@ -257,7 +262,7 @@ duration, image, output sizes), and `strict_mode_changed`. Full table in
   change to those flags needs a decision entry and a canary test run. See
   [security-review.md](security-review.md) for the phase 6 residual-risk list.
 - Scope tests must cover, at minimum: default deny; allow/deny precedence; wildcard vs apex; ports/schemes;
-  path prefixes; method defaults and explicit write methods; IDN/punycode and mixed case; trailing dots;
+  path prefixes; method matching (any-method default in D28, explicit method filters); IDN/punycode and mixed case; trailing dots;
   IPv4/IPv6 literals and IPv4-mapped IPv6; loopback/private/link-local/metadata ranges; DNS rebinding pinning;
   redirects across hosts/schemes/ports including 307/308 preserving method/body; limits and Retry-After;
   parsing failures (invalid URL, bad port).

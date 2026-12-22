@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="560" height="560" viewBox="0 0 560 560" role="img" aria-labelledby="title desc">
-  <title id="title">Pi Hiena logo</title>
-  <desc id="desc">Hiena mark: a pixel-block H adapted from the Pi logo.</desc>
-  <!-- Adapted from Pi's logo (MIT, Copyright (c) 2026 Earendil Inc.). -->
-  <path fill="#4d9abf" d="M0 0H112V560H0Z"/>
-  <path fill="#e76f51" d="M112 224H448V336H112Z"/>
-  <path fill="#f1be58" d="M448 0H560V560H448Z"/>
-</svg>

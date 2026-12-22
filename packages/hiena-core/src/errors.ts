@@ -15,6 +15,8 @@ export type HienaErrorCode =
 	| "finding_not_found"
 	| "credential_not_found"
 	| "payload_not_found"
+	| "knowledge_not_found"
+	| "knowledge_unavailable"
 	| "sandbox_unavailable"
 	| "proxy_unavailable"
 	| "service_unavailable"

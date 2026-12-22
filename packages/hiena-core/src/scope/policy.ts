@@ -5,7 +5,7 @@ import { HienaError } from "../errors.ts";
 /** Allowed or denied rule effect; deny wins over allow. */
 export type ScopeEffect = "allow" | "deny";
 
-/** One matcher rule; omitted fields match any value except safe-method and default-port defaults. */
+/** One matcher rule; omitted fields match any value except default-port restriction on allow rules. */
 export interface ScopeRule {
 	id?: string;
 	effect: ScopeEffect;
@@ -68,7 +68,6 @@ export type ScopeEvaluation =
 			ruleId?: string;
 	  };
 
-export const SAFE_METHODS: readonly string[] = ["GET", "HEAD", "OPTIONS"];
 const SUPPORTED_SCHEMES = new Set(["http", "https"]);
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -353,18 +352,11 @@ function ruleDimensions(rule: ScopeRule, req: RequestParts, allowRule: boolean) 
 	} else {
 		portsOk = true;
 	}
-	let methodsOk: boolean;
-	if (rule.methods !== undefined) {
-		methodsOk = rule.methods.includes(req.method);
-	} else if (allowRule) {
-		methodsOk = SAFE_METHODS.includes(req.method);
-	} else {
-		methodsOk = true;
-	}
+	const methodsOk = rule.methods === undefined || rule.methods.includes(req.method);
 	return { hostsOk, pathsOk, schemesOk, portsOk, methodsOk };
 }
 
-/** Evaluates URL parts against the policy rules (deny-wins, default-deny, safe methods default). */
+/** Evaluates URL parts against the policy rules (deny-wins, default-deny, any method unless listed). */
 export function evaluatePolicy(policy: ScopePolicy, req: RequestParts): ScopeEvaluation {
 	for (const rule of policy.rules) {
 		if (rule.effect !== "deny") continue;

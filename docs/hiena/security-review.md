@@ -8,7 +8,7 @@ controls, tests, and residual risks. This is an engineering review, not an exter
 | Requirement | Implementation | Tests |
 | --- | --- | --- |
 | Service-enforced, default-deny scope for active actions | `HienaService.admitAction`/`checkHop` in `packages/hiena-core`; used by `http_send`, `flow_replay`, `fuzz_batch`, `finding_verify`, browser open/navigate and the browser `Fetch` navigation guard; scope changed only by CLI or explicit user-edited/confirmed Pi actions (D25) | `scope.test.ts`, `scope-inputs.test.ts`, `service-http.test.ts`, `browser.test.ts`, `browser-subresource.test.ts`, `fuzz.test.ts`, `hiena-pi` extension test |
-| Deny-wins, explicit write methods, safe-method default | `scope/policy.ts` evaluation; CLI-only scope revisions; no scope mutation tool | `scope.test.ts`, `store.test.ts` |
+| Deny-wins, explicit write methods, safe-method default | `scope/policy.ts` evaluation; CLI-only scope revisions; no scope mutation tool | `scope.test.ts`, `store.test.ts` (method default superseded by D28: any method unless listed) |
 | Redirects re-checked, manual default | `http/client.ts` per-hop `verifyHop` + `redirect_blocked`; browser contexts manual only | `service-http.test.ts`, `scope.test.ts` |
 | DNS/private-address blocking and pinning | `checkScopeUrl` resolves and classifies addresses; guarded client pins the vetted address | `scope.test.ts`, `service-http.test.ts` |
 | Rate/concurrency limits across sessions/tools | per-engagement `RateLimiter` in `service.ts`; `fuzz_batch` waits on `retryAfterMs` and never exceeds policy concurrency | `rate-limit.test.ts`, `fuzz.test.ts` |
