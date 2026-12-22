@@ -1,6 +1,6 @@
 # hiena
 
-The `hiena` command: engagement and scope management, service entry point, browser control, and read/export
+The `hiena` command: engagement and scope management, service entry point, dedicated browser control, and read/export
 commands for flows, evidence, findings, and audit events.
 
 `pihiena` is the one-command launcher: it prepares the isolated `$HIENA_HOME/agent` profile (Hiena themes,

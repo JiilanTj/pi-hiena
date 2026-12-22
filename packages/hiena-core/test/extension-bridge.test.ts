@@ -131,25 +131,42 @@ describe("Chrome extension bridge", () => {
 			if (!isCdpCommand(value)) return;
 			const { id, shareId, method, params } = value;
 			const respond = (result: Record<string, unknown>) => extension.sendJson({ type: "cdp_result", id, result });
+			if (method === "Page.getFrameTree") {
+				respond({ frameTree: { frame: { id: "frame-1", url: currentUrl } } });
+				return;
+			}
+			if (method === "Page.createIsolatedWorld") {
+				respond({ executionContextId: 7 });
+				return;
+			}
 			if (method === "Runtime.evaluate") {
 				const expression = typeof params.expression === "string" ? params.expression : "";
-				if (expression.includes("data-hiena-ref") || expression.includes("actionable")) {
+				if (expression.includes("actionable")) {
+					respond({ result: { type: "object", objectId: "snapshot-elements" } });
+				} else if (expression.includes("location.href")) {
+					respond({ result: { type: "object", value: { url: currentUrl, title: currentTitle } } });
+				} else {
+					respond({ result: { type: "boolean", value: true } });
+				}
+				return;
+			}
+			if (method === "Runtime.callFunctionOn") {
+				const fn = typeof params.functionDeclaration === "string" ? params.functionDeclaration : "";
+				if (fn.includes("this.payload")) {
 					respond({
 						result: {
 							type: "object",
 							value: {
 								text: 'e1 button "Go"\n---\nHello from shared tab',
-								refs: ["e1"],
+								refCount: 1,
 								truncated: false,
 								title: currentTitle,
 								url: currentUrl,
 							},
 						},
 					});
-				} else if (expression.includes("location.href")) {
-					respond({ result: { type: "object", value: { url: currentUrl, title: currentTitle } } });
 				} else {
-					respond({ result: { type: "boolean", value: true } });
+					respond({ result: { type: "object", value: {} } });
 				}
 				return;
 			}

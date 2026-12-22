@@ -1,9 +1,10 @@
 # Hiena tools
 
 Status: implemented for phases 1-6. Inputs/outputs below describe the implemented model-facing contracts (schemas
-in `packages/hiena-pi/src/tools.ts`; the standalone runtime also adds `subagent`). Exact JSON Schema / TypeBox
-definitions land with the implementation. Tool availability is phased (see [roadmap.md](roadmap.md)); calling an
-unavailable tool returns `not_supported`. Runnable code mode examples are in [recipes.md](recipes.md).
+in `packages/hiena-pi/src/tools.ts`; the standalone runtime also adds `subagent`, and the Pi extension also adds
+the user-confirmed scope proposal `scope_add`). Exact JSON Schema / TypeBox definitions land with the
+implementation. Tool availability is phased (see [roadmap.md](roadmap.md)); calling an unavailable tool returns
+`not_supported`. Runnable code mode examples are in [recipes.md](recipes.md).
 
 All tools act on the single active engagement of the service. There is no `engagement` parameter anywhere, by
 design (see [security.md](security.md#model-capability-limits)).
@@ -106,14 +107,21 @@ containing its `flowId`.
 
 ## Browser tools
 
-The browser is the engagement's dedicated Chrome profile (phase 1). Every tab is a handle `tab_*`; element refs
-come from the latest `browser_snapshot` of that tab and fail with `ref_stale` after navigation or if the node is
-gone.
+Hiena owns a dedicated per-engagement headed Chrome profile (D5/D31). `browser_open` and `browser_navigate`
+start Chrome automatically; no extension pairing, shared tab, or mitmdump is needed. The personal-Chrome
+extension remains an optional user mode. Every browser tool accepts an optional `tab` (`tab_*` from
+`browser_open`/`browser_tabs`) and defaults to the active tab; `browser_navigate` opens a tab when none exists.
+Element refs come from the latest `browser_snapshot` of that tab and fail with `ref_stale` after navigation,
+reload, a text snapshot, or if the node is gone. Refs are CDP remote-object handles kept in an isolated
+JavaScript world: no DOM attributes/markers are added, and Hiena's page scripts do not pass through page hooks.
+The browser launches with a natural profile (`--disable-blink-features=AutomationControlled`, normal window
+size, installed Chrome); headless test mode normalizes UA/screen/WebGL. CDP `Runtime` is not enabled by default;
+console API capture is opt-in via `browser_console`.
 
 ### `browser_open`
 
-Opens a tab in the engagement browser. Starts Chrome if not running (headed, dedicated profile). If `url` is
-given it must pass scope; otherwise the tab opens at `about:blank`.
+Opens a new tab in the engagement browser. Starts Chrome if not running (headed, dedicated profile). If `url` is
+given it must pass scope and is navigated with load waiting; otherwise the tab opens at `about:blank`.
 
 ```ts
 { url?: string } → { tab: string, url: string, title: string }
@@ -127,38 +135,49 @@ given it must pass scope; otherwise the tab opens at `about:blank`.
 
 ### `browser_navigate`
 
-Navigates the tab. Redirect hops are scope-checked; a blocked hop fails the call with `scope_denied`
-(`redirect_blocked`) and leaves the tab at the last safe page.
+Navigates the tab (active tab when omitted) to an in-scope URL; if no tab exists, opens one. Redirect hops are
+scope-checked; a blocked hop fails the call with `scope_denied` (`redirect_blocked`) and leaves the tab at the
+last safe page.
 
 ```ts
-{ tab: string, url: string, wait?: "load" | "domcontentloaded" | "none" }  // default "load"
+{ tab?: string, url: string, wait?: "load" | "domcontentloaded" | "none" }  // default "load"
 → { tab: string, url: string, title: string, status?: number }
 ```
 
 ### `browser_snapshot`
 
-Returns a compact, bounded text representation of the page for reasoning and action:
+Returns a compact, bounded text representation of the page for reasoning and action, plus current `url`/`title`:
 
 - `view: "actionable"` (default): visible interactive elements with refs (`e1`, `e2`, ...), their role/name,
-  and a bounded text excerpt of the page.
+  bounded `<select>` option labels, and a bounded text excerpt of the page.
 - `view: "text"`: visible text only, no refs.
 
 Output is target-derived content; it may contain arbitrary text. It is returned as tool text with page
 provenance, never executed or interpreted by Hiena.
 
 ```ts
-{ tab: string, view?: "actionable" | "text", maxChars?: number }
-→ { snapshotId: string, text: string, truncated: boolean, refCount: number }
+{ tab?: string, view?: "actionable" | "text", maxChars?: number }
+→ { snapshotId: string, text: string, truncated: boolean, refCount: number, url: string, title: string }
 ```
 
 ### `browser_click`
 
-Clicks an element from the latest snapshot. If the click starts a navigation, the navigation guard checks scope
-before the request goes out; a blocked navigation returns `scope_denied`, and the call result notes it.
+Clicks an element from the latest snapshot. Defaults to a left single click; `button` may be `left`, `right`,
+or `middle`, and `clickCount` is `1` or `2` (double-click). If the click starts a navigation, the navigation
+guard checks scope before the request goes out; a blocked navigation returns `scope_denied`, and the call result
+notes it.
 
 ```ts
-{ tab: string, ref: string }
+{ tab?: string, ref: string, button?: "left" | "right" | "middle", clickCount?: 1 | 2 }
 → { tab: string, url: string, title: string, navigated: boolean }
+```
+
+### `browser_hover`
+
+Moves the mouse over an element from the latest snapshot (menus, tooltips, hover handlers).
+
+```ts
+{ tab?: string, ref: string } → { tab: string, url: string, title: string }
 ```
 
 ### `browser_type`
@@ -168,8 +187,18 @@ Sets text in an input, textarea, or contenteditable element from the latest snap
 for Enter. Typing a value that triggers page JS is fine; form submission is guarded like any navigation.
 
 ```ts
-{ tab: string, ref: string, text: string, mode?: "replace" | "append" }
+{ tab?: string, ref: string, text: string, mode?: "replace" | "append" }
 → { tab: string, url: string }
+```
+
+### `browser_select`
+
+Selects an option in a `<select>` element from the latest snapshot by exact option `value` or visible `label`
+(exactly one required), dispatching `input` and `change` events.
+
+```ts
+{ tab?: string, ref: string, value?: string, label?: string }
+→ { tab: string, value: string, label: string }
 ```
 
 ### `browser_press`
@@ -180,7 +209,7 @@ and chords with `Mod+` (Command on macOS) or `Ctrl+`/`Alt+`/`Shift+` with a sing
 Unsupported keys return `invalid_arguments`.
 
 ```ts
-{ tab: string, key: string }
+{ tab?: string, key: string }
 → { tab: string, url: string, title: string }
 ```
 
@@ -189,7 +218,7 @@ Unsupported keys return `invalid_arguments`.
 Scrolls the page or the nearest scrollable element under focus.
 
 ```ts
-{ tab: string, direction: "down" | "up" | "top" | "bottom", amount?: number }  // pixels; default one viewport
+{ tab?: string, direction: "down" | "up" | "top" | "bottom", amount?: number }  // pixels; default one viewport
 → { tab: string }
 ```
 
@@ -200,7 +229,7 @@ Waits for a condition. `selector` uses CSS selectors only. `network_idle` means 
 returns when the user resumes via CLI/UI or the timeout expires; it is audited.
 
 ```ts
-{ tab: string,
+{ tab?: string,
   for: { kind: "load" }
      | { kind: "selector", selector: string, state?: "present" | "visible" | "removed" }
      | { kind: "network_idle", idleMs?: number }
@@ -215,26 +244,43 @@ Captures the viewport or full page. Returns an image block (visible to a multimo
 as an artifact.
 
 ```ts
-{ tab: string, scope?: "viewport" | "page" }
+{ tab?: string, scope?: "viewport" | "page" }
 → { artifactHash: string, width: number, height: number, truncated?: boolean } + image block
 ```
 
 ### `browser_console`
 
 Returns buffered console messages, page errors, and browser log entries for the tab, in order, bounded.
-Messages captured since the tab opened; use `afterSeq` to page.
+Console API capture is opt-in for stealth: the first call on a tab enables CDP `Runtime` for that tab and
+returns `enabledNow: true` with a note; entries from before that call are not captured (reload or interact
+after enabling). Browser `Log` entries are collected from tab start. Use `afterSeq` to page.
 
 ```ts
-{ tab: string, afterSeq?: number, limit?: number }
-→ { entries: Array<{ seq: number, level: "debug"|"log"|"info"|"warn"|"error", text: string, url?: string, line?: number }>, nextSeq: number, truncated: boolean }
+{ tab?: string, afterSeq?: number, limit?: number }
+→ {
+  entries: Array<{ seq: number, level: "debug"|"log"|"info"|"warn"|"error", text: string, url?: string, line?: number }>,
+  nextSeq: number, truncated: boolean, captureEnabled: true, enabledNow: boolean, note?: string
+}
+```
+
+### `browser_history`
+
+Goes back, goes forward, or reloads the active tab (or `tab`). Document navigations are guarded and scope-checked
+like `browser_navigate`; reload prechecks the current HTTP(S) URL through the service. Returns `moved: false` for
+back/forward when no history entry exists.
+
+```ts
+{ tab?: string, action: "back" | "forward" | "reload", wait?: "load" | "domcontentloaded" | "none" }
+→ { tab: string, url: string, title: string, moved: boolean }
 ```
 
 ### `browser_close`
 
-Closes one tab. Closing the browser itself is a CLI/service action, not a model tool.
+Closes one tab (active tab when `tab` is omitted). Closing the browser itself is a CLI/service action, not a
+model tool.
 
 ```ts
-{ tab: string } → { closed: true }
+{ tab?: string } → { closed: true }
 ```
 
 ## Traffic tools
@@ -693,6 +739,33 @@ unanswered children return an error result with role/status details.
 ```
 
 ## Scope tool
+
+### `scope_add` (Pi extension only)
+
+Proposes adding allow targets to the active engagement's scope from the model side. This is **not** a direct
+scope mutation: the Pi extension validates targets, requires an interactive UI, and shows the exact list and
+reason in a user confirmation dialog. Denial, abort, or no UI leaves scope unchanged. Only explicit user approval
+calls the user-only service control action `scope_add_allow` (note `pi: model scope request approved by user`),
+which commits a new scope revision and audits it with actor `user`; private/local targets still trigger the
+separate `allowPrivateAddresses` confirmation. There is no `scope_add` in the standalone Durable runtime
+(`hiena run`/`hiena chat`) and no service tool that can mutate scope.
+
+```ts
+{
+  targets: string[],       // 1-50 entries: host, *.host, or http(s) URL
+  reason?: string          // optional short reason shown to the user
+} → {
+  approved: true,
+  targets: string[],
+  rulesAdded: number,
+  scopeRevision: number,
+  hasPrivateHost: boolean
+}
+```
+
+On denial the tool returns an error (`scope_denied`) with `{ approved: false, rulesAdded: 0, targets }`; no
+scope revision is created. Callers should use `/hiena-scope <targets>` or `hiena scope add` if the UI is not
+interactive.
 
 ### `scope_status`
 

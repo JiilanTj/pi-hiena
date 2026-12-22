@@ -155,12 +155,14 @@ is the recommended way to script fan-out, filtering, and loops without flooding 
 An engagement is created by the user (`hiena init <name>`) with an empty default-deny scope. Scope rules,
 limits, and policy are versioned; every revision is stored and referenced by flows and audit entries. Only the
 user modifies scope (`hiena scope ...`, or explicit user actions in the Pi extension: editing/confirming the
-first-prompt scope proposal or `/hiena-scope`, D25); there is no model tool to change it, and published changes are
-audited with actor `user`. `scope_status` lets the model read the current policy.
+first-prompt scope proposal, `/hiena-scope`, or approving a `scope_add` proposal, D25/D32); there is no model tool
+that changes scope directly, and published changes are audited with actor `user`. `scope_status` lets the model
+read the current policy.
 
 The scope engine evaluates every active Hiena action: `http_send`, `flow_replay`, `finding_verify` replay,
-`browser_open` with a URL, `browser_navigate`, and navigations caused by `browser_click` / `browser_press` /
-`browser_type` submitting a form. Rules are host/scheme/port/path/method matchers with deny-wins and
+`browser_open` with a URL, `browser_navigate`, `browser_history`, and navigations caused by `browser_click` /
+`browser_hover` / `browser_select` / `browser_press` / `browser_type` submitting a form. Rules are
+host/scheme/port/path/method matchers with deny-wins and
 default-deny; no regex. The full policy shape and evaluation algorithm, including normalization, redirects,
 DNS/private-address blocking, and rate limits, are in
 [data-model.md](data-model.md#scope-policy) and [security.md](security.md#scope-enforcement).
@@ -174,22 +176,35 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
 
 - One Chrome profile per engagement under `$HIENA_HOME/profiles/<profile-id>/` (default profile id equals the
   engagement id), launched headed by the service on demand. `HIENA_CHROME_HEADLESS=1` runs Chrome headless for
-  CI and fixture tests. The user logs in manually once; cookies and storage persist in the profile.
-- Launch flags: dedicated `--user-data-dir`, `--remote-debugging-pipe` (no TCP debugging port),
-  `--no-first-run`, `--no-default-browser-check`, and `--proxy-server=http://127.0.0.1:<port>` together with
-  `--proxy-bypass-list=<-loopback>` when the proxy capture is running at browser launch. Chrome is discovered at
-  the standard macOS location or `HIENA_CHROME_PATH`; a missing or incompatible Chrome fails with
-  `browser_unavailable`.
+  CI and fixture tests. The user logs in manually once; cookies and storage persist in the profile. Hiena owns
+  this browser: no extension pairing or mitmproxy is needed for browser work; the personal-Chrome extension
+  (phase 3) remains optional.
+- Launch flags (D31): dedicated `--user-data-dir`, `--remote-debugging-pipe` (no TCP debugging port),
+  `--no-first-run`, `--no-default-browser-check`, `--disable-blink-features=AutomationControlled` (natural
+  `navigator.webdriver === false`), `--window-size=1440,900`, headless `--headless=new` only for tests/CI, and
+  `--proxy-server=http://127.0.0.1:<port>` with `--proxy-bypass-list=<-loopback>` when the proxy capture is
+  running at browser launch. Headless mode also applies a normal Chrome UA/userAgentMetadata override and
+  1440x900/2x screen emulation; WebGL stays enabled. Chrome is discovered at the standard macOS location or
+  `HIENA_CHROME_PATH`; a missing or incompatible Chrome fails with `browser_unavailable`.
 - The service owns a small CDP client over the pipe (null-terminated JSON frames) instead of embedding
   Playwright/Puppeteer: deterministic behavior, no browser download, and exact control over which domains are
-  attached and captured. The service tracks tabs in memory (`tab_*` handles); after a service restart tabs are
+  attached and captured. The service tracks tabs in memory (`tab_*` handles); tab arguments are optional and
+  default to the active tab; `browser_navigate` opens a tab when none exists. After a service restart tabs are
   gone but the profile's cookies remain.
-- Tools: open/list/close tabs, navigate with scope-checked redirects, snapshot the page into a compact text tree
-  with element refs, click/type/press/scroll/wait, viewport/page screenshot, console log read. Exact contracts
-  are in [tools.md](tools.md).
-- Snapshot refs (`e12` style) resolve to CDP backend nodes tracked by the controller. Navigation, reload, or
-  removed nodes make old refs fail with `ref_stale`; the agent re-snapshots. Actions require refs from the
-  tab's latest snapshot generation.
+- Tools: open/list/close tabs, navigate + history (back/forward/reload) with scope-checked redirects, snapshot
+  the page into a compact text tree with element refs plus `url`/`title`, click (left/right/middle, double),
+  hover, type, select, press, scroll, wait, viewport/page screenshot, and console log read. Exact contracts are
+  in [tools.md](tools.md).
+- Snapshot refs (`e12` style) are CDP remote-object handles into an isolated-world element array, not DOM
+  attributes: snapshot/action scripts run in an isolated JavaScript world so page hooks on `document.querySelector`
+  do not observe Hiena's queries and no `data-hiena-ref` or other marker reaches the DOM. Navigation, reload,
+  removed nodes, or text snapshots make old refs fail with `ref_stale`; the agent re-snapshots. Hiena does not
+  patch native page functions or inject main-world init scripts.
+- Console capture is opt-in per tab for stealth: the CDP `Runtime` domain is not enabled by default (avoiding
+  Runtime console-serialization detection); `browser_console` enables it on first use and states that capture
+  starts then. `Log` domain browser log entries are always collected. Page hooks cannot detect Hiena's isolated
+  world evaluations, and target pages see a normal headed Chrome profile; advanced anti-bot/CAPTCHA checks can
+  still challenge the browser (manual user completion stays available).
 - Network capture: attach `Network`, `Page`, `Runtime`, `Log`, and `Fetch` domains per tab. Completed requests
   become flows with source `browser`, including failures, redirect hops, and WebSocket handshakes/frames.
   Response bodies are fetched via `Network.getResponseBody`; evicted bodies set `body_unavailable`. WebSocket
@@ -203,7 +218,7 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
   profile's download directory under `$HIENA_HOME` and are never opened or executed automatically.
 - No JavaScript evaluation tool in phase 1. A later `browser_eval` needs a separate decision because arbitrary
   page-context script crosses trust boundaries; page scripting for authenticated replay uses the narrow
-  `http_send` browser-auth path.
+  `http_send` browser-auth path (executed in the isolated world with the tab's cookies).
 
 ### Personal Chrome (phase 3)
 

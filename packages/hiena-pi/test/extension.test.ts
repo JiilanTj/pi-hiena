@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createEngagement, HienaService, resolveHienaPaths, startServiceServer } from "@pi-hiena/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import hiena, { TOOLS } from "../src/index.ts";
+import hiena, { PI_TOOLS } from "../src/index.ts";
 
 function fakeExtensionApi() {
 	const tools = new Map<string, ToolDefinition>();
@@ -53,10 +53,14 @@ describe("hiena-pi extension", () => {
 	it("registers the phase 1 tool set with schemas and prompt guidance", () => {
 		const fake = fakeExtensionApi();
 		hiena(fake.pi);
-		expect([...fake.tools.keys()].sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
-		expect(fake.tools.size).toBe(31);
+		expect([...fake.tools.keys()].sort()).toEqual(PI_TOOLS.map((tool) => tool.name).sort());
+		expect(fake.tools.size).toBe(35);
+		expect(fake.tools.has("scope_add")).toBe(true);
 		expect(fake.tools.has("knowledge_grabber")).toBe(true);
-		for (const spec of TOOLS) {
+		expect(fake.tools.has("browser_hover")).toBe(true);
+		expect(fake.tools.has("browser_select")).toBe(true);
+		expect(fake.tools.has("browser_history")).toBe(true);
+		for (const spec of PI_TOOLS) {
 			const registered = fake.tools.get(spec.name);
 			expect(registered?.parameters, spec.name).toBeDefined();
 			expect(registered?.outputSchema, spec.name).toBeDefined();
@@ -112,7 +116,7 @@ describe("hiena-pi extension", () => {
 		const sessionHandlers = fake.handlers.get("session_start") ?? [];
 		expect(sessionHandlers).toHaveLength(1);
 		await (sessionHandlers[0] as (event: unknown, ctx: unknown) => Promise<void>)({ type: "session_start" }, {});
-		expect(fake.activeTools()).toEqual(TOOLS.map((tool) => tool.name));
+		expect(fake.activeTools()).toEqual(PI_TOOLS.map((tool) => tool.name));
 		expect(fake.activeTools()).not.toContain("bash");
 		expect(fake.activeTools()).not.toContain("read");
 		expect(fake.activeTools()).not.toContain("write");
@@ -375,5 +379,80 @@ describe("hiena-pi extension", () => {
 		expect(afterScope).toContain("ALLOW");
 		expect(afterScope).toContain("ANY");
 		expect(afterScope).toContain("example.com");
+	});
+
+	it("scope_add requires explicit user confirmation and records approved scope changes as user actions", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-pi-scope-add-"));
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "scope-add-test");
+		const service = new HienaService({ paths });
+		await service.refreshEngagement();
+		const server = await startServiceServer(service, paths);
+		cleanup.push(async () => {
+			await server.close();
+			rmSync(dir, { recursive: true, force: true });
+		});
+		const fake = fakeExtensionApi();
+		hiena(fake.pi);
+		const scopeAdd = fake.tools.get("scope_add");
+		if (scopeAdd === undefined) throw new Error("scope_add not registered");
+		const confirm = vi.fn();
+		const notify = vi.fn();
+		const ctx = {
+			hasUI: true,
+			mode: "print",
+			cwd: "/tmp",
+			ui: { confirm, notify },
+		};
+
+		// Missing interactive UI: no scope mutation.
+		const noUi = await scopeAdd.execute("scope-no-ui", { targets: ["example.com"] }, undefined, undefined, {
+			...ctx,
+			hasUI: false,
+		} as never);
+		expect(noUi.isError).toBe(true);
+		expect(service.engagement().currentScope().policy.rules).toHaveLength(0);
+
+		// User denies: no scope mutation and scope revision is unchanged.
+		confirm.mockResolvedValueOnce(false);
+		const denied = await scopeAdd.execute(
+			"scope-denied",
+			{ targets: ["example.com"] },
+			undefined,
+			undefined,
+			ctx as never,
+		);
+		expect(denied.isError).toBe(true);
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(service.engagement().currentScope().revision).toBe(1);
+		expect(service.engagement().currentScope().policy.rules).toHaveLength(0);
+
+		// User approves: rules are committed through the user-only control action and audited as user.
+		confirm.mockResolvedValueOnce(true);
+		const approved = await scopeAdd.execute(
+			"scope-approved",
+			{ targets: ["juice-shop.herokuapp.com"], reason: "authorized practice target" },
+			undefined,
+			undefined,
+			ctx as never,
+		);
+		expect(approved.isError).toBeUndefined();
+		expect(confirm).toHaveBeenCalledTimes(2);
+		expect(notify.mock.calls.some((call) => String(call[0]).includes("Hiena scope disimpan"))).toBe(true);
+		expect(service.engagement().currentScope().policy.rules).toContainEqual({
+			effect: "allow",
+			hosts: ["juice-shop.herokuapp.com"],
+		});
+		const audit = service.engagement().store.listAudit();
+		expect(
+			audit.some(
+				(event) =>
+					event.action === "scope_revision_created" &&
+					event.actor === "user" &&
+					event.detail?.note === "pi: model scope request approved by user",
+			),
+		).toBe(true);
 	});
 });

@@ -91,8 +91,12 @@ export async function dispatchToolHandler(
 			return handleBrowserSnapshot(service, rawArgs);
 		case "browser_click":
 			return handleBrowserClick(service, rawArgs, context);
+		case "browser_hover":
+			return handleBrowserHover(service, rawArgs, context);
 		case "browser_type":
 			return handleBrowserType(service, rawArgs);
+		case "browser_select":
+			return handleBrowserSelect(service, rawArgs);
 		case "browser_press":
 			return handleBrowserPress(service, rawArgs, context);
 		case "browser_scroll":
@@ -102,9 +106,11 @@ export async function dispatchToolHandler(
 		case "browser_screenshot":
 			return handleBrowserScreenshot(service, rawArgs);
 		case "browser_console":
-			return handleBrowserConsole(service, rawArgs);
+			return await handleBrowserConsole(service, rawArgs);
+		case "browser_history":
+			return await handleBrowserHistory(service, rawArgs, context);
 		case "browser_close":
-			return handleBrowserClose(service, rawArgs);
+			return await handleBrowserClose(service, rawArgs);
 		case "http_send":
 			return handleHttpSend(service, rawArgs, context);
 		case "recon_endpoints":
@@ -244,16 +250,27 @@ async function handleBrowserNavigate(
 	context: ToolCallContext,
 ): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "url", "wait"], "browser_navigate");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const url = requireString(args, "url");
 	const wait =
 		args.wait === undefined ? "load" : requireEnum(args.wait, ["load", "domcontentloaded", "none"] as const, "wait");
 	const browser = await service.getBrowser();
 	const release = await admitBrowserAction(service, url, "GET");
+	let createdTab: string | null = null;
 	try {
-		const info = await browser.navigate(tab, url, wait, LIMITS.waitTimeoutDefaultMs, context.signal);
+		let targetTab = tab;
+		if (targetTab === undefined && browser.tabCount() === 0) {
+			const opened = await browser.openTab();
+			targetTab = opened.tab;
+			createdTab = opened.tab;
+			service.audit("agent", "browser_tab_opened", { detail: { tab: opened.tab, url: opened.url } });
+		}
+		const info = await browser.navigate(targetTab, url, wait, LIMITS.waitTimeoutDefaultMs, context.signal);
 		await browser.flushCaptures();
 		return jsonResult(info);
+	} catch (error) {
+		if (createdTab !== null) await browser.closeTab(createdTab).catch(() => undefined);
+		throw error;
 	} finally {
 		release();
 	}
@@ -261,7 +278,7 @@ async function handleBrowserNavigate(
 
 async function handleBrowserSnapshot(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "view", "maxChars"], "browser_snapshot");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const view =
 		args.view === undefined ? "actionable" : requireEnum(args.view, ["actionable", "text"] as const, "view");
 	const maxChars = clampLimit(
@@ -279,23 +296,58 @@ async function handleBrowserClick(
 	rawArgs: unknown,
 	context: ToolCallContext,
 ): Promise<ToolResult> {
-	const args = expectArgs(rawArgs, ["tab", "ref"], "browser_click");
-	const tab = requireString(args, "tab");
+	const args = expectArgs(rawArgs, ["tab", "ref", "button", "clickCount"], "browser_click");
+	const tab = optionalString(args, "tab");
 	const ref = requireString(args, "ref");
+	const button =
+		args.button === undefined ? "left" : requireEnum(args.button, ["left", "right", "middle"] as const, "button");
+	const clickCount = optionalNumber(args, "clickCount") ?? 1;
+	if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 2) {
+		throw new HienaError("invalid_arguments", "clickCount must be 1 or 2");
+	}
 	const browser = await service.getBrowser();
-	const result = await browser.click(tab, ref, context.signal);
+	const result = await browser.click(tab, ref, {
+		button,
+		clickCount,
+		...(context.signal === undefined ? {} : { signal: context.signal }),
+	});
 	await browser.flushCaptures();
 	return jsonResult(result);
 }
 
+async function handleBrowserHover(
+	service: HienaService,
+	rawArgs: unknown,
+	context: ToolCallContext,
+): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["tab", "ref"], "browser_hover");
+	const tab = optionalString(args, "tab");
+	const ref = requireString(args, "ref");
+	const browser = await service.getBrowser();
+	return jsonResult(await browser.hover(tab, ref, context.signal));
+}
+
 async function handleBrowserType(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "ref", "text", "mode"], "browser_type");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const ref = requireString(args, "ref");
 	const text = requireString(args, "text");
 	const mode = args.mode === undefined ? "replace" : requireEnum(args.mode, ["replace", "append"] as const, "mode");
 	const browser = await service.getBrowser();
 	return jsonResult(await browser.type(tab, ref, text, mode));
+}
+
+async function handleBrowserSelect(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["tab", "ref", "value", "label"], "browser_select");
+	const tab = optionalString(args, "tab");
+	const ref = requireString(args, "ref");
+	const value = optionalString(args, "value");
+	const label = optionalString(args, "label");
+	if ((value === undefined && label === undefined) || (value !== undefined && label !== undefined)) {
+		throw new HienaError("invalid_arguments", "browser_select requires exactly one of value or label");
+	}
+	const browser = await service.getBrowser();
+	return jsonResult(await browser.select(tab, ref, value === undefined ? { label: label as string } : { value }));
 }
 
 async function handleBrowserPress(
@@ -304,7 +356,7 @@ async function handleBrowserPress(
 	context: ToolCallContext,
 ): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "key"], "browser_press");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const key = requireString(args, "key");
 	const browser = await service.getBrowser();
 	const result = await browser.press(tab, key, context.signal);
@@ -314,7 +366,7 @@ async function handleBrowserPress(
 
 async function handleBrowserScroll(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "direction", "amount"], "browser_scroll");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const direction = requireEnum(args.direction, ["down", "up", "top", "bottom"] as const, "direction");
 	const amount = optionalNumber(args, "amount");
 	if (amount !== undefined && amount < 0) throw new HienaError("invalid_arguments", "amount must be >= 0");
@@ -328,7 +380,7 @@ async function handleBrowserWait(
 	context: ToolCallContext,
 ): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "for", "timeoutMs"], "browser_wait");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const forSpec = expectRecord(args.for, "for");
 	const kind = requireEnum(forSpec.kind, ["load", "selector", "network_idle", "user"] as const, "for.kind");
 	let parsedFor: WaitForSpec["for"];
@@ -362,7 +414,7 @@ async function handleBrowserWait(
 
 async function handleBrowserScreenshot(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "scope"], "browser_screenshot");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const scope =
 		args.scope === undefined ? "viewport" : requireEnum(args.scope, ["viewport", "page"] as const, "scope");
 	const browser = await service.getBrowser();
@@ -380,22 +432,51 @@ async function handleBrowserScreenshot(service: HienaService, rawArgs: unknown):
 
 async function handleBrowserConsole(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab", "afterSeq", "limit"], "browser_console");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const afterSeqRaw = optionalNumber(args, "afterSeq");
 	if (afterSeqRaw !== undefined && (!Number.isInteger(afterSeqRaw) || afterSeqRaw < 0)) {
 		throw new HienaError("invalid_arguments", "afterSeq must be a non-negative integer");
 	}
 	const limit = clampLimit(optionalNumber(args, "limit"), LIMITS.consoleEntries, 1, LIMITS.consoleEntriesMax);
 	const browser = await service.getBrowser();
-	return jsonResult(browser.console(tab, afterSeqRaw ?? 0, limit));
+	return jsonResult(await browser.console(tab, afterSeqRaw ?? 0, limit));
+}
+
+async function handleBrowserHistory(
+	service: HienaService,
+	rawArgs: unknown,
+	context: ToolCallContext,
+): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["tab", "action", "wait"], "browser_history");
+	const tab = optionalString(args, "tab");
+	const action = requireEnum(args.action, ["back", "forward", "reload"] as const, "action");
+	const wait =
+		args.wait === undefined ? "load" : requireEnum(args.wait, ["load", "domcontentloaded", "none"] as const, "wait");
+	const browser = await service.getBrowser();
+	if (action === "reload") {
+		const info = await browser.currentInfo(tab);
+		if (info.url.startsWith("http://") || info.url.startsWith("https://")) {
+			const release = await admitBrowserAction(service, info.url, "GET");
+			try {
+				const result = await browser.history(tab, action, wait, LIMITS.waitTimeoutDefaultMs, context.signal);
+				await browser.flushCaptures();
+				return jsonResult(result);
+			} finally {
+				release();
+			}
+		}
+	}
+	const result = await browser.history(tab, action, wait, LIMITS.waitTimeoutDefaultMs, context.signal);
+	await browser.flushCaptures();
+	return jsonResult(result);
 }
 
 async function handleBrowserClose(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
 	const args = expectArgs(rawArgs, ["tab"], "browser_close");
-	const tab = requireString(args, "tab");
+	const tab = optionalString(args, "tab");
 	const browser = await service.getBrowser();
 	const result = await browser.closeTab(tab);
-	service.audit("agent", "browser_tab_closed", { detail: { tab } });
+	service.audit("agent", "browser_tab_closed", { detail: { tab: result.closed ? (tab ?? "active") : tab } });
 	return jsonResult(result);
 }
 

@@ -111,6 +111,16 @@ export function formatToolAction(toolName: string, args: unknown): ToolSummary {
 	switch (toolName) {
 		case "scope_status":
 			return { label: "SCOPE", summary: "baca scope" };
+		case "scope_add": {
+			const targets = recordAt(args, "targets");
+			const list = Array.isArray(targets)
+				? targets.filter((entry): entry is string => typeof entry === "string")
+				: [];
+			return {
+				label: "SCOPE",
+				summary: list.length === 0 ? "minta tambah scope" : list.slice(0, 2).join(", "),
+			};
+		}
 		case "knowledge_grabber": {
 			const pkg = recordAt(args, "package");
 			const source = stringAt(args, "source");
@@ -143,9 +153,19 @@ export function formatToolAction(toolName: string, args: unknown): ToolSummary {
 				label: "CLICK",
 				summary: [stringAt(args, "tab"), stringAt(args, "ref")].filter(Boolean).join(" "),
 			};
+		case "browser_hover":
+			return {
+				label: "HOVER",
+				summary: [stringAt(args, "tab"), stringAt(args, "ref")].filter(Boolean).join(" "),
+			};
 		case "browser_type":
 			return {
 				label: "TYPE",
+				summary: [stringAt(args, "tab"), stringAt(args, "ref")].filter(Boolean).join(" "),
+			};
+		case "browser_select":
+			return {
+				label: "SELECT",
 				summary: [stringAt(args, "tab"), stringAt(args, "ref")].filter(Boolean).join(" "),
 			};
 		case "browser_press":
@@ -167,6 +187,11 @@ export function formatToolAction(toolName: string, args: unknown): ToolSummary {
 			return { label: "SHOT", summary: stringAt(args, "tab") ?? "" };
 		case "browser_console":
 			return { label: "CONSOLE", summary: stringAt(args, "tab") ?? "" };
+		case "browser_history":
+			return {
+				label: "HISTORY",
+				summary: [stringAt(args, "tab"), stringAt(args, "action")].filter(Boolean).join(" "),
+			};
 		case "browser_close":
 			return { label: "CLOSE", summary: stringAt(args, "tab") ?? "" };
 		case "flow_search":

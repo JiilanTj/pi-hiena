@@ -39,17 +39,21 @@ Actors and inputs:
 The scope policy applies to every **active action** Hiena performs at the request of the model:
 
 `http_send`, `flow_replay`, `fuzz_batch` request re-sends, `finding_verify` re-sends, `browser_open` with a URL,
-`browser_navigate`, and browser actions that cause navigation or form submission (`browser_click`,
-`browser_press`, `browser_type`). Passive recording of page subresources and static endpoint extraction
-(`recon_endpoints`, no network I/O) are observation, not active actions.
+`browser_navigate`, `browser_history`, and browser actions that cause navigation or form submission
+(`browser_click`, `browser_hover`, `browser_select`, `browser_press`, `browser_type`). Passive recording of page
+subresources and static endpoint extraction (`recon_endpoints`, no network I/O) are observation, not active
+actions.
 
 Requirements:
 
 - **Service-enforced and default-deny.** Every check runs in `@pi-hiena/core` inside the service, before bytes
   are sent or a navigation is committed. An empty scope allows nothing. There is no tool argument that bypasses
-  scope, no "force" or "debug" flag, and no model tool that changes scope or selects another engagement. User
-  scope actions outside the CLI are limited to trusted Pi extension interaction (first-prompt editor + explicit
-  save, `/hiena-scope`) through user-only control actions; the model cannot call control actions (D25).
+  scope, no "force" or "debug" flag, and no model tool that directly changes scope or selects another engagement.
+  User scope actions outside the CLI are limited to trusted Pi extension interaction (first-prompt editor +
+  explicit save, `/hiena-scope`) through user-only control actions; the model cannot call control actions (D25).
+  The Pi extension's `scope_add` tool (D32) only *proposes* exact targets: trusted extension code shows a user
+  confirmation, and only an explicit approval calls the user-only `scope_add_allow` control action (audited as
+  user); denial, abort, or missing UI changes nothing. The standalone Durable runtime has no `scope_add` tool.
 - **Deny-wins rules.** Scope policy is a versioned list of host/scheme/port/path/method matchers plus limits;
   any matching deny rule denies. Rules have no regex. Normalization and matching are defined in
   [data-model.md](data-model.md#scope-policy).
@@ -67,7 +71,11 @@ Requirements:
   cases.
 - **Browser navigation.** Main-frame navigations caused by tools go through a CDP `Fetch` guard evaluating the
   same policy. A blocked navigation fails the document request, returns `scope_denied`, and is audited. Proxy
-  password, URL, and CA trust are never modifiable by model tools.
+  password, URL, and CA trust are never modifiable by model tools. Hiena's own snapshot/action scripts and
+  browser-auth fetch run in an isolated JavaScript world with no DOM marker attributes (D31), so page hooks do not
+  observe Hiena's DOM queries; the CDP `Runtime` domain is not enabled by default, and `browser_console` opts into
+  console API capture per tab on first use. These are naturalness/least-observation measures, not a weakening of
+  scope, redaction, or audit.
 - **Rate limits are part of scope.** Per-engagement, per-host, and concurrency budgets apply across all
   sessions, tabs, and code mode scripts. `429`/`503` with `Retry-After` backs off; limits are never lifted by a
   tool argument. A model can slow itself down but cannot raise its budget.
@@ -151,14 +159,16 @@ model tool exports reports or returns raw captured data.
 - **Provenance in outputs.** Tool results that contain target-derived text are labeled by the tool contract
   (page snapshot, response body previews) so the model and UI can distinguish them from Hiena's own status
   messages. Labels are not enforcement.
-- **No automatic scope expansion.** The model cannot add a host to scope, switch engagements, approve a blocked
-  navigation, or change a finding to `verified`. Those are user or deterministic-validation actions.
+- **No automatic scope expansion.** The model cannot add a host to scope without the user, switch engagements,
+  approve a blocked navigation, or change a finding to `verified`. Those are user or deterministic-validation
+  actions; `scope_add` (Pi extension, D32) is only a user-confirmed proposal whose approval is recorded as a user
+  scope revision.
 
 ## Model capability limits
 
 The model's tools are an explicit allowlist. These are never model tools: scope mutation, engagement switch,
-audit modification, raw secret fetch, credential creation/read, CA trust/install, proxy start/stop/reconfigure,
-arbitrary CDP/eval, package install, report export, and direct SQLite access. The model can read `scope_status`;
+audit modification, raw secret fetch, credential creation/read, cookie/storage read, CA trust/install, proxy
+start/stop/reconfigure, arbitrary CDP/eval, package install, report export, and direct SQLite access. The model can read `scope_status`;
 that is the only scope-related tool. The only shell-like tool is `sandbox_exec` (D23): it runs only inside a fresh
 network-none container with read-only rootfs, dropped capabilities, no-new-privileges, resource limits, and only
 the per-engagement `sandbox/` workspace mounted; it never falls back to a host shell and returns
@@ -213,7 +223,9 @@ Be explicit about what Hiena does not contain:
   there. Workspace disk usage is unbounded. Timeout/cancel container cleanup is best-effort.
 - **Chrome is a separate process** but runs as the user with the user's profile access (dedicated profile only,
   or explicitly shared tabs in personal mode). Chrome's own security boundary protects the profile; Hiena adds
-  no sandbox around Chrome.
+  no sandbox around Chrome. The D31 natural profile (automation flag off, isolated-world scripts, no default
+  Runtime.enable, no DOM markers) reduces obvious automation signals but is not a guarantee against advanced
+  anti-bot fingerprinting or managed challenges; CAPTCHA/MFA can still require the user in the headed window.
 - **Same-OS-user processes are inside the trust boundary.** `$HIENA_HOME` is `0700`, the socket is `0600`, and
   the proxy/extension endpoints bind loopback only, which excludes other macOS users. It does not defend against
   malware running as the same user, which could read the profile, DB, or Keychain. Upstream Pi's `SECURITY.md`

@@ -35,6 +35,11 @@ async function startPageServer(portRef: () => number, html: () => string): Promi
 			res.end('{"ok":true,"cta":"clicked"}');
 			return;
 		}
+		if (url.pathname === "/second") {
+			res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+			res.end("<!doctype html><html><head><title>Second</title></head><body>Second page</body></html>");
+			return;
+		}
 		if (url.pathname === "/redirect-out") {
 			res.writeHead(302, { location: `http://127.0.0.1:${portRef()}/` });
 			res.end();
@@ -63,7 +68,10 @@ const fixtureHtml = (outPort: number) => `<!doctype html>
 	<h1>Fixture App</h1>
 	<input id="name" name="name" placeholder="Your name" aria-label="Your name">
 	<button id="go" type="button">Go</button>
+	<select id="pick" name="pick" aria-label="Pick"><option value="a">Alpha</option><option value="b">Beta</option></select>
+	<button id="hover" type="button" aria-label="Hover me">Hover</button>
 	<div id="result"></div>
+	<div id="hover-result"></div>
 	<a id="escape" href="http://127.0.0.1:${outPort}/escape">Escape</a>
 	<script>
 		console.log("page loaded");
@@ -72,6 +80,9 @@ const fixtureHtml = (outPort: number) => `<!doctype html>
 			const text = await res.text();
 			document.getElementById("result").textContent = text;
 			console.log("fetched", text);
+		});
+		document.getElementById("hover").addEventListener("mouseover", () => {
+			document.getElementById("hover-result").textContent = "hovered";
 		});
 	</script>
 </body></html>`;
@@ -146,27 +157,62 @@ describe("dedicated Chrome browser controller", () => {
 		expect(opened.url).toBe(`${base}/`);
 		expect(opened.title).toBe("Hiena Fixture");
 		const tab = opened.tab;
-		await tool(service, "browser_wait", { tab, for: { kind: "network_idle", idleMs: 100 }, timeoutMs: 5000 });
+		await tool(service, "browser_wait", { for: { kind: "network_idle", idleMs: 100 }, timeoutMs: 5000 });
+
+		// Console capture is opt-in for stealth; enabling it then reloading collects console messages.
+		const consoleFirst = details<{ captureEnabled: boolean; enabledNow: boolean }>(
+			await tool(service, "browser_console", {}),
+		);
+		expect(consoleFirst.captureEnabled).toBe(true);
+		expect(consoleFirst.enabledNow).toBe(true);
+		await tool(service, "browser_history", { action: "reload" });
+		await tool(service, "browser_wait", { for: { kind: "load" }, timeoutMs: 5000 });
 
 		const tabs = details<{ tabs: Array<{ tab: string; url: string; active: boolean }> }>(
 			await tool(service, "browser_tabs", {}),
 		);
 		expect(tabs.tabs).toEqual([{ tab, url: `${base}/`, title: "Hiena Fixture", active: true }]);
 
-		const snapshot = details<{ snapshotId: string; text: string; refCount: number; truncated: boolean }>(
-			await tool(service, "browser_snapshot", { tab }),
-		);
-		expect(snapshot.refCount).toBeGreaterThanOrEqual(3);
+		const snapshot = details<{
+			snapshotId: string;
+			text: string;
+			refCount: number;
+			truncated: boolean;
+			url: string;
+			title: string;
+		}>(await tool(service, "browser_snapshot", {}));
+		expect(snapshot.refCount).toBeGreaterThanOrEqual(5);
 		expect(snapshot.text).toContain("Fixture App");
-		const inputRef = findSnapshotRef(snapshot.text, (line) => line.includes("input") && line.includes("Your name"));
-		const buttonRef = findSnapshotRef(snapshot.text, (line) => line.includes("button") && line.includes("Go"));
-		const escapeRef = findSnapshotRef(snapshot.text, (line) => line.includes("href") && line.includes("Escape"));
+		expect(snapshot.url).toBe(`${base}/`);
+		expect(snapshot.title).toBe("Hiena Fixture");
+		expect(findSnapshotRef(snapshot.text, (line) => line.includes("input") && line.includes("Your name"))).toMatch(
+			/^e\d+$/,
+		);
+		expect(findSnapshotRef(snapshot.text, (line) => line.includes("button") && line.includes("Go"))).toMatch(
+			/^e\d+$/,
+		);
+		const selectRef = findSnapshotRef(snapshot.text, (line) => line.includes("select") && line.includes("Pick"));
+		const hoverRef = findSnapshotRef(snapshot.text, (line) => line.includes("button") && line.includes("Hover me"));
 
-		await tool(service, "browser_type", { tab, ref: inputRef, text: "Hiena" });
-		await tool(service, "browser_click", { tab, ref: buttonRef });
-		await tool(service, "browser_wait", { tab, for: { kind: "network_idle", idleMs: 100 }, timeoutMs: 5000 });
+		const selected = details<{ value: string; label: string }>(
+			await tool(service, "browser_select", { ref: selectRef, label: "Beta" }),
+		);
+		expect(selected).toMatchObject({ value: "b", label: "Beta" });
+		await tool(service, "browser_hover", { ref: hoverRef });
+		const hovered = details<{ text: string }>(await tool(service, "browser_snapshot", { view: "text" }));
+		expect(hovered.text).toContain("hovered");
+
+		// Text snapshot drops refs; take a fresh actionable snapshot for the remaining actions.
+		const snapshot2 = details<{ text: string }>(await tool(service, "browser_snapshot", {}));
+		const inputRef2 = findSnapshotRef(snapshot2.text, (line) => line.includes("input") && line.includes("Your name"));
+		const buttonRef2 = findSnapshotRef(snapshot2.text, (line) => line.includes("button") && line.includes("Go"));
+		const escapeRef2 = findSnapshotRef(snapshot2.text, (line) => line.includes("href") && line.includes("Escape"));
+
+		await tool(service, "browser_type", { ref: inputRef2, text: "Hiena" });
+		await tool(service, "browser_click", { ref: buttonRef2, clickCount: 1 });
+		await tool(service, "browser_wait", { for: { kind: "network_idle", idleMs: 100 }, timeoutMs: 5000 });
 		const consoleResult = details<{ entries: Array<{ level: string; text: string }> }>(
-			await tool(service, "browser_console", { tab }),
+			await tool(service, "browser_console", {}),
 		);
 		const consoleText = consoleResult.entries.map((entry) => entry.text).join("\n");
 		expect(consoleText).toContain("page loaded");
@@ -195,7 +241,7 @@ describe("dedicated Chrome browser controller", () => {
 			),
 		).toBe(true);
 
-		const screenshot = await tool(service, "browser_screenshot", { tab, scope: "viewport" });
+		const screenshot = await tool(service, "browser_screenshot", { scope: "viewport" });
 		const image = screenshot.content.find((part) => part.type === "image");
 		expect(image).toBeDefined();
 		const shotDetails = details<{ artifactHash: string; width: number; height: number }>(screenshot);
@@ -235,9 +281,7 @@ describe("dedicated Chrome browser controller", () => {
 
 		// Out-of-scope click navigation is blocked by the Fetch guard.
 		const outBefore = outServer.requests.length;
-		const clickDenied = await tool(service, "browser_click", { tab, ref: escapeRef }).catch(
-			(error: unknown) => error,
-		);
+		const clickDenied = await tool(service, "browser_click", { ref: escapeRef2 }).catch((error: unknown) => error);
 		expect(clickDenied).toBeInstanceOf(HienaError);
 		if (clickDenied instanceof HienaError) {
 			expect(clickDenied.code).toBe("scope_denied");
@@ -246,7 +290,6 @@ describe("dedicated Chrome browser controller", () => {
 
 		// Out-of-scope prechecked navigation is denied before Chrome navigates.
 		const directDenied = await tool(service, "browser_navigate", {
-			tab,
 			url: `http://127.0.0.1:${outPort}/`,
 		}).catch((error: unknown) => error);
 		expect(directDenied).toBeInstanceOf(HienaError);
@@ -257,7 +300,6 @@ describe("dedicated Chrome browser controller", () => {
 
 		// A redirect to an out-of-scope port is blocked by the guard during navigation.
 		const redirectDenied = await tool(service, "browser_navigate", {
-			tab,
 			url: `${base}/redirect-out`,
 		}).catch((error: unknown) => error);
 		expect(redirectDenied).toBeInstanceOf(HienaError);
@@ -269,9 +311,22 @@ describe("dedicated Chrome browser controller", () => {
 
 		// Stale refs fail cleanly after navigation.
 		await tool(service, "browser_navigate", { tab, url: `${base}/` });
-		const stale = await tool(service, "browser_click", { tab, ref: inputRef }).catch((error: unknown) => error);
+		const stale = await tool(service, "browser_click", { tab, ref: inputRef2 }).catch((error: unknown) => error);
 		expect(stale).toBeInstanceOf(HienaError);
 		if (stale instanceof HienaError) expect(stale.code).toBe("ref_stale");
+
+		// History back/forward and reload work and stay on scope-checked navigations.
+		await tool(service, "browser_navigate", { url: `${base}/second` });
+		const back = details<{ url: string; moved: boolean }>(await tool(service, "browser_history", { action: "back" }));
+		expect(back).toMatchObject({ url: `${base}/`, moved: true });
+		const forward = details<{ url: string; moved: boolean }>(
+			await tool(service, "browser_history", { action: "forward" }),
+		);
+		expect(forward).toMatchObject({ url: `${base}/second`, moved: true });
+		const reload = details<{ url: string; title: string }>(
+			await tool(service, "browser_history", { action: "reload" }),
+		);
+		expect(reload.title).toBe("Second");
 
 		const audit = test.engagement.store.listAudit();
 		expect(audit.some((event) => event.action === "browser_tab_opened")).toBe(true);

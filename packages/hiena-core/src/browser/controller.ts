@@ -105,6 +105,13 @@ interface BlockedNavigation {
 interface SnapshotState {
 	snapshotId: string;
 	refs: Set<string>;
+	elementsObjectId: string;
+}
+
+interface UserAgentOverride {
+	userAgent: string;
+	platform: string;
+	metadata: Record<string, unknown>;
 }
 
 interface PendingRequest {
@@ -143,6 +150,9 @@ interface TabState {
 	shareId?: string;
 	url: string;
 	title: string;
+	frameId: string;
+	isolatedContextId: number | null;
+	consoleCaptureEnabled: boolean;
 	snapshot: SnapshotState | null;
 	consoleEntries: ConsoleEntry[];
 	nextConsoleSeq: number;
@@ -179,9 +189,8 @@ interface FlowWaiter {
 const SNAPSHOT_SCRIPT = (view: "actionable" | "text", maxChars: number): string => `(() => {
 	const view = ${JSON.stringify(view)};
 	const maxChars = ${JSON.stringify(maxChars)};
-	for (const el of document.querySelectorAll("[data-hiena-ref]")) el.removeAttribute("data-hiena-ref");
 	const lines = [];
-	const refs = [];
+	const elements = [];
 	const isVisible = (el) => {
 		const r = el.getBoundingClientRect();
 		if (r.width <= 0 || r.height <= 0) return false;
@@ -196,8 +205,7 @@ const SNAPSHOT_SCRIPT = (view: "actionable" | "text", maxChars: number): string 
 			if (!isVisible(el)) continue;
 			n += 1;
 			const ref = "e" + n;
-			el.setAttribute("data-hiena-ref", ref);
-			refs.push(ref);
+			elements.push(el);
 			let label = "";
 			const aria = el.getAttribute("aria-label");
 			if (aria) label = aria;
@@ -212,6 +220,10 @@ const SNAPSHOT_SCRIPT = (view: "actionable" | "text", maxChars: number): string 
 			if (type) detail += "[type=" + type + "]";
 			const href = el.getAttribute("href");
 			if (href && el.tagName === "A") detail += " href=" + JSON.stringify(href.slice(0, 200));
+			if (el.tagName === "SELECT") {
+				const options = Array.from(el.options).slice(0, 12).map((o) => String(o.label || o.text || o.value || "").slice(0, 60));
+				if (options.length > 0) detail += " options=" + JSON.stringify(options);
+			}
 			lines.push(ref + " " + detail + " " + JSON.stringify(label));
 		}
 	}
@@ -222,7 +234,10 @@ const SNAPSHOT_SCRIPT = (view: "actionable" | "text", maxChars: number): string 
 		text = text.slice(0, maxChars);
 		truncated = true;
 	}
-	return { text, refs, truncated, title: document.title || "", url: location.href };
+	return {
+		payload: { text, truncated, title: document.title || "", url: location.href, refCount: elements.length },
+		elements,
+	};
 })()`;
 
 const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
@@ -245,6 +260,7 @@ const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: numb
 export class BrowserController {
 	private readonly options: BrowserControllerOptions;
 	private cdp: CdpConnection | null = null;
+	private userAgentOverride: UserAgentOverride | null = null;
 	private dedicatedStarting: Promise<void> | null = null;
 	private tabs = new Map<string, TabState>();
 	private tabsBySession = new Map<string, TabState>();
@@ -292,7 +308,9 @@ export class BrowserController {
 			"--remote-debugging-pipe",
 			"--no-first-run",
 			"--no-default-browser-check",
-			...(this.options.headless === true ? ["--headless=new", "--disable-gpu"] : []),
+			"--disable-blink-features=AutomationControlled",
+			"--window-size=1440,900",
+			...(this.options.headless === true ? ["--headless=new"] : []),
 			...(this.options.proxyServer === undefined
 				? []
 				: [`--proxy-server=${this.options.proxyServer}`, "--proxy-bypass-list=<-loopback>"]),
@@ -305,7 +323,8 @@ export class BrowserController {
 			this.markClosed(reason);
 		});
 		try {
-			await cdp.send("Browser.getVersion", {}, undefined, 15000);
+			const version = await cdp.send("Browser.getVersion", {}, undefined, 15000);
+			this.userAgentOverride = this.options.headless === true ? buildHeadlessUserAgentOverride(version) : null;
 		} catch (error) {
 			this.cdp = null;
 			await cdp.close();
@@ -313,6 +332,36 @@ export class BrowserController {
 				? error
 				: new HienaError("browser_unavailable", "Chrome did not respond over CDP");
 		}
+	}
+
+	private async initializeTab(tab: TabState): Promise<void> {
+		await this.send(tab, "Page.enable");
+		await this.send(tab, "Network.enable");
+		if (tab.backend === "dedicated" && this.userAgentOverride !== null) {
+			const override = this.userAgentOverride;
+			await this.send(tab, "Network.setUserAgentOverride", {
+				userAgent: override.userAgent,
+				acceptLanguage: "en-US,en;q=0.9",
+				platform: override.platform,
+				userAgentMetadata: override.metadata,
+			});
+		}
+		if (tab.backend === "dedicated" && this.options.headless === true) {
+			await this.send(tab, "Emulation.setDeviceMetricsOverride", {
+				width: 1440,
+				height: 813,
+				deviceScaleFactor: 2,
+				mobile: false,
+				screenWidth: 1440,
+				screenHeight: 900,
+			});
+		}
+		await this.send(tab, "Log.enable");
+		const tree = await this.send(tab, "Page.getFrameTree");
+		const frameTree = isRecord(tree.frameTree) ? tree.frameTree : null;
+		const frame = frameTree !== null && isRecord(frameTree.frame) ? frameTree.frame : null;
+		if (frame !== null && typeof frame.id === "string") tab.frameId = frame.id;
+		await this.send(tab, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
 	}
 
 	private send(
@@ -346,6 +395,9 @@ export class BrowserController {
 			shareId: info.shareId,
 			url: info.url,
 			title: info.title,
+			frameId: "",
+			isolatedContextId: null,
+			consoleCaptureEnabled: false,
 			snapshot: null,
 			consoleEntries: [],
 			nextConsoleSeq: 1,
@@ -367,13 +419,7 @@ export class BrowserController {
 		this.extensionTabs.set(info.shareId, tab);
 		this.activeTabId = tab.tabId;
 		try {
-			await Promise.all([
-				this.send(tab, "Page.enable"),
-				this.send(tab, "Network.enable"),
-				this.send(tab, "Runtime.enable"),
-				this.send(tab, "Log.enable"),
-				this.send(tab, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }),
-			]);
+			await this.initializeTab(tab);
 		} catch (error) {
 			this.removeTab(tab.tabId);
 			throw error;
@@ -435,6 +481,9 @@ export class BrowserController {
 			backend: "dedicated",
 			url: "about:blank",
 			title: "",
+			frameId: "",
+			isolatedContextId: null,
+			consoleCaptureEnabled: false,
 			snapshot: null,
 			consoleEntries: [],
 			nextConsoleSeq: 1,
@@ -455,13 +504,7 @@ export class BrowserController {
 		this.tabsBySession.set(sessionId, tab);
 		this.activeTabId = tab.tabId;
 		try {
-			await Promise.all([
-				cdp.send("Page.enable", {}, sessionId),
-				cdp.send("Network.enable", {}, sessionId),
-				cdp.send("Runtime.enable", {}, sessionId),
-				cdp.send("Log.enable", {}, sessionId),
-				cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, sessionId),
-			]);
+			await this.initializeTab(tab);
 		} catch (error) {
 			this.removeTab(tab.tabId);
 			throw error;
@@ -479,187 +522,312 @@ export class BrowserController {
 		return result;
 	}
 
-	/** Returns the tab state or throws tab_not_found. */
-	private requireTab(tabId: string): TabState {
-		const tab = this.tabs.get(tabId);
-		if (tab === undefined) throw new HienaError("tab_not_found", `Browser tab not found: ${tabId}`);
-		this.activeTabId = tabId;
+	/** Returns the tab state or throws tab_not_found; omitted tab means the active tab. */
+	private requireTab(tabId?: string): TabState {
+		const resolvedId = tabId ?? this.activeTabId;
+		const tab = resolvedId === null || resolvedId === undefined ? undefined : this.tabs.get(resolvedId);
+		if (tab === undefined) {
+			throw new HienaError(
+				"tab_not_found",
+				tabId === undefined
+					? "No active tab; call browser_open or browser_navigate first"
+					: `Browser tab not found: ${tabId}`,
+			);
+		}
+		this.activeTabId = tab.tabId;
 		return tab;
 	}
 
 	/** Navigates a tab; redirects are checked by the Fetch navigation guard. */
 	async navigate(
-		tabId: string,
+		tabId: string | undefined,
 		rawUrl: string,
 		wait: "load" | "domcontentloaded" | "none",
 		timeoutMs: number,
 		signal?: AbortSignal,
 	): Promise<TabInfo> {
 		const tab = this.requireTab(tabId);
+		await this.runPageAction(tab, () => this.send(tab, "Page.navigate", { url: rawUrl }), wait, timeoutMs, signal);
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url, title: info.title };
+	}
+
+	private async runPageAction(
+		tab: TabState,
+		action: () => Promise<Record<string, unknown>>,
+		wait: "load" | "domcontentloaded" | "none",
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<Record<string, unknown>> {
 		const beforeBlocked = tab.blockedSeq;
 		const eventWaiter =
 			wait === "none" ? null : this.addPageEventWaiter(tab, wait === "load" ? "load" : "domcontentloaded");
 		const blockedPromise = this.waitForBlockedAfter(tab, beforeBlocked, timeoutMs, signal);
 		try {
-			const response = await this.send(tab, "Page.navigate", { url: rawUrl });
+			const response = await action();
 			const errorText = typeof response.errorText === "string" ? response.errorText : null;
 			if (errorText !== null && errorText !== "") {
 				const blocked = await this.waitForBlockedAfter(tab, beforeBlocked, 250, signal);
-				if (blocked !== null) {
-					throw new HienaError("scope_denied", blocked.message, {
-						reason: blocked.reason === "private_address" ? "private_address" : "redirect_blocked",
-						url: blocked.url,
-						blockedUrl: blocked.url,
-					});
-				}
+				if (blocked !== null) throw scopeDeniedFromNavGuard(blocked);
 				throw new HienaError("internal", `Navigation failed: ${errorText}`);
 			}
 			if (wait !== "none" && eventWaiter !== null) {
-				await Promise.race([
-					this.waitForPageEvent(tab, eventWaiter, timeoutMs, signal),
-					blockedPromise.then((blocked) => {
-						if (blocked !== null)
-							throw new HienaError("scope_denied", blocked.message, {
-								reason: blocked.reason === "private_address" ? "private_address" : "redirect_blocked",
-								url: blocked.url,
-								blockedUrl: blocked.url,
-							});
-					}),
+				const outcome = await Promise.race([
+					this.waitForPageEvent(tab, eventWaiter, timeoutMs, signal).then(() => null),
+					blockedPromise,
 				]);
+				if (outcome !== null) throw scopeDeniedFromNavGuard(outcome);
 			}
 			const blockedNow = await Promise.race([blockedPromise, delay(10, signal).then(() => null)]);
-			if (blockedNow !== null) {
-				throw new HienaError("scope_denied", blockedNow.message, {
-					reason: blockedNow.reason === "private_address" ? "private_address" : "redirect_blocked",
-					url: blockedNow.url,
-					blockedUrl: blockedNow.url,
-				});
-			}
+			if (blockedNow !== null) throw scopeDeniedFromNavGuard(blockedNow);
+			return response;
 		} finally {
 			if (eventWaiter !== null) tab.pageEventWaiters.delete(eventWaiter);
 		}
+	}
+
+	/** Moves back/forward in tab history or reloads; document requests stay scope-checked. */
+	async history(
+		tabId: string | undefined,
+		action: "back" | "forward" | "reload",
+		wait: "load" | "domcontentloaded" | "none",
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<TabInfo & { moved: boolean }> {
+		const tab = this.requireTab(tabId);
+		if (action === "back" || action === "forward") {
+			const history = await this.send(tab, "Page.getNavigationHistory");
+			const entries = Array.isArray(history.entries) ? history.entries : [];
+			const currentIndex = numberOrNull(history.currentIndex) ?? 0;
+			const targetIndex = action === "back" ? currentIndex - 1 : currentIndex + 1;
+			if (targetIndex < 0 || targetIndex >= entries.length) {
+				const info = await this.readPageInfo(tab);
+				return { tab: tab.tabId, url: info.url, title: info.title, moved: false };
+			}
+			const target = isRecord(entries[targetIndex]) ? entries[targetIndex] : null;
+			const entryId = target !== null ? numberOrNull(target.id) : null;
+			if (entryId === null) throw new HienaError("internal", "Navigation history entry is missing an id");
+			await this.runPageAction(
+				tab,
+				() => this.send(tab, "Page.navigateToHistoryEntry", { entryId }),
+				wait,
+				timeoutMs,
+				signal,
+			);
+			const info = await this.readPageInfo(tab);
+			return { tab: tab.tabId, url: info.url, title: info.title, moved: true };
+		}
+		await this.runPageAction(tab, () => this.send(tab, "Page.reload", {}), wait, timeoutMs, signal);
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url, title: info.title, moved: true };
+	}
+
+	/** Returns current URL/title for a tab (active tab when omitted). */
+	async currentInfo(tabId?: string): Promise<TabInfo> {
+		const tab = this.requireTab(tabId);
 		const info = await this.readPageInfo(tab);
 		return { tab: tab.tabId, url: info.url, title: info.title };
 	}
 
-	/** Snapshot of the page as a bounded text tree with refs. */
+	/** Snapshot of the page as a bounded text tree with refs (no DOM markers). */
 	async snapshot(
-		tabId: string,
+		tabId: string | undefined,
 		view: "actionable" | "text",
 		maxChars: number,
-	): Promise<{ snapshotId: string; text: string; truncated: boolean; refCount: number }> {
+	): Promise<{ snapshotId: string; text: string; truncated: boolean; refCount: number; url: string; title: string }> {
 		const tab = this.requireTab(tabId);
-		const value = await this.evaluateValue(tab, SNAPSHOT_SCRIPT(view, maxChars));
-		if (!isRecord(value)) throw new HienaError("internal", "Snapshot script returned unexpected value");
-		const text = typeof value.text === "string" ? value.text : "";
-		const refsRaw = Array.isArray(value.refs) ? value.refs : [];
-		const refs = new Set(refsRaw.filter((ref): ref is string => typeof ref === "string"));
+		const remote = await this.evaluateRemote(tab, SNAPSHOT_SCRIPT(view, maxChars));
+		const elementsObjectId = typeof remote.objectId === "string" ? remote.objectId : null;
+		if (elementsObjectId === null) {
+			throw new HienaError("internal", "Snapshot script did not return an element handle");
+		}
+		let payload: Record<string, unknown>;
+		try {
+			const payloadRemote = await this.callFunctionOn(
+				tab,
+				elementsObjectId,
+				"function(){ return this.payload; }",
+				[],
+				true,
+			);
+			if (!isRecord(payloadRemote.value))
+				throw new HienaError("internal", "Snapshot script returned unexpected value");
+			payload = payloadRemote.value;
+		} catch (error) {
+			await this.releaseObject(tab, elementsObjectId);
+			throw error;
+		}
+		const text = typeof payload.text === "string" ? payload.text : "";
+		const rawCount = numberOrNull(payload.refCount) ?? 0;
+		const refCount = Math.max(0, Math.floor(rawCount));
+		const refs = new Set<string>();
+		for (let index = 1; index <= refCount; index++) refs.add(`e${index}`);
 		const snapshotId = newId("snp");
-		tab.snapshot = { snapshotId, refs };
-		if (typeof value.url === "string") tab.url = value.url;
-		if (typeof value.title === "string") tab.title = value.title;
+		if (tab.snapshot !== null) await this.releaseObject(tab, tab.snapshot.elementsObjectId);
+		tab.snapshot = { snapshotId, refs, elementsObjectId };
+		if (typeof payload.url === "string") tab.url = payload.url;
+		if (typeof payload.title === "string") tab.title = payload.title;
 		return {
 			snapshotId,
 			text,
-			truncated: value.truncated === true,
-			refCount: refs.size,
+			truncated: payload.truncated === true,
+			refCount,
+			url: tab.url,
+			title: tab.title,
 		};
 	}
 
 	/** Clicks an element from the latest snapshot. */
 	async click(
-		tabId: string,
+		tabId: string | undefined,
 		ref: string,
-		signal?: AbortSignal,
+		options: { signal?: AbortSignal; button?: "left" | "right" | "middle"; clickCount?: number } = {},
 	): Promise<{ tab: string; url: string; title: string; navigated: boolean }> {
 		const tab = this.requireTab(tabId);
-		this.requireRef(tab, ref);
 		const before = await this.readPageInfo(tab);
 		const beforeSeq = tab.blockedSeq;
-		const rect = await this.evaluateValue(
-			tab,
-			`(() => {
-				const el = document.querySelector('[data-hiena-ref="${escapeAttr(ref)}"]');
-				if (!el) return null;
-				el.scrollIntoView({ block: "center", inline: "center" });
-				const r = el.getBoundingClientRect();
-				return { x: r.left + r.width / 2, y: r.top + r.height / 2, visible: r.width > 0 && r.height > 0 };
-			})()`,
-		);
-		if (!isRecord(rect) || !isFiniteNumber(rect.x) || !isFiniteNumber(rect.y) || rect.visible !== true) {
-			throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
-		}
+		const rect = await this.elementRect(tab, ref);
+		const button = options.button ?? "left";
+		const clickCount = options.clickCount ?? 1;
 		await this.send(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-		await this.send(tab, "Input.dispatchMouseEvent", {
-			type: "mousePressed",
-			x: rect.x,
-			y: rect.y,
-			button: "left",
-			clickCount: 1,
-		});
-		await this.send(tab, "Input.dispatchMouseEvent", {
-			type: "mouseReleased",
-			x: rect.x,
-			y: rect.y,
-			button: "left",
-			clickCount: 1,
-		});
-		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
+		for (let count = 1; count <= clickCount; count++) {
+			await this.send(tab, "Input.dispatchMouseEvent", {
+				type: "mousePressed",
+				x: rect.x,
+				y: rect.y,
+				button,
+				clickCount: count,
+			});
+			await this.send(tab, "Input.dispatchMouseEvent", {
+				type: "mouseReleased",
+				x: rect.x,
+				y: rect.y,
+				button,
+				clickCount: count,
+			});
+		}
+		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, options.signal);
 		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
-		await delay(30, signal);
+		await delay(30, options.signal);
 		const after = await this.readPageInfo(tab);
 		return { tab: tab.tabId, url: after.url, title: after.title, navigated: after.url !== before.url };
 	}
 
+	/** Moves the mouse over an element from the latest snapshot. */
+	async hover(
+		tabId: string | undefined,
+		ref: string,
+		signal?: AbortSignal,
+	): Promise<{ tab: string; url: string; title: string }> {
+		const tab = this.requireTab(tabId);
+		const beforeSeq = tab.blockedSeq;
+		const rect = await this.elementRect(tab, ref);
+		await this.send(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
+		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
+		await delay(30, signal);
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url, title: info.title };
+	}
+
 	/** Types text into an input/textarea/contenteditable element from the latest snapshot. */
 	async type(
-		tabId: string,
+		tabId: string | undefined,
 		ref: string,
 		text: string,
 		mode: "replace" | "append",
 	): Promise<{ tab: string; url: string }> {
 		const tab = this.requireTab(tabId);
-		this.requireRef(tab, ref);
-		const selector = `[data-hiena-ref="${escapeAttr(ref)}"]`;
-		const focused = await this.evaluateValue(
-			tab,
-			`(() => {
-				const el = document.querySelector(${JSON.stringify(selector)});
-				if (!el) return false;
-				el.focus();
-				const isField = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
-				if (${JSON.stringify(mode)} === "replace") {
-					if (isField) el.select();
-					else if (el.isContentEditable) {
+		const objectId = await this.elementObjectId(tab, ref);
+		let focused: unknown;
+		try {
+			const remote = await this.callFunctionOn(
+				tab,
+				objectId,
+				`function(mode) {
+					this.focus();
+					const isField = this.tagName === "INPUT" || this.tagName === "TEXTAREA";
+					if (mode === "replace") {
+						if (isField) this.select();
+						else if (this.isContentEditable) {
+							const range = document.createRange();
+							range.selectNodeContents(this);
+							const sel = window.getSelection();
+							if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+						} else if (typeof this.select === "function") this.select();
+					} else if (isField) {
+						const len = this.value.length;
+						this.setSelectionRange(len, len);
+					} else if (this.isContentEditable) {
 						const range = document.createRange();
-						range.selectNodeContents(el);
-						const sel = window.getSelection();
-						if (sel) { sel.removeAllRanges(); sel.addRange(range); }
-					} else if (typeof el.select === "function") el.select();
-				} else {
-					if (isField) {
-						const len = el.value.length;
-						el.setSelectionRange(len, len);
-					} else if (el.isContentEditable) {
-						const range = document.createRange();
-						range.selectNodeContents(el);
+						range.selectNodeContents(this);
 						range.collapse(false);
 						const sel = window.getSelection();
 						if (sel) { sel.removeAllRanges(); sel.addRange(range); }
 					}
-				}
-				return true;
-			})()`,
-		);
+					return true;
+				}`,
+				[{ value: mode }],
+				true,
+			);
+			focused = remote.value;
+		} finally {
+			await this.releaseObject(tab, objectId);
+		}
 		if (focused !== true) throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
 		await this.send(tab, "Input.insertText", { text });
 		const info = await this.readPageInfo(tab);
 		return { tab: tab.tabId, url: info.url };
 	}
 
+	/** Selects an option in a <select> element from the latest snapshot. */
+	async select(
+		tabId: string | undefined,
+		ref: string,
+		selection: { value?: string; label?: string },
+	): Promise<{ tab: string; value: string; label: string }> {
+		const tab = this.requireTab(tabId);
+		const objectId = await this.elementObjectId(tab, ref);
+		try {
+			const remote = await this.callFunctionOn(
+				tab,
+				objectId,
+				`function(selection) {
+					if (this.tagName !== "SELECT") return { ok: false, reason: "not_select" };
+					const options = Array.from(this.options || []);
+					const index = selection.value !== undefined
+						? options.findIndex((option) => option.value === selection.value)
+						: options.findIndex((option) => option.label === selection.label || option.text === selection.label);
+					if (index < 0) return { ok: false, reason: "option_not_found" };
+					this.selectedIndex = index;
+					this.dispatchEvent(new Event("input", { bubbles: true }));
+					this.dispatchEvent(new Event("change", { bubbles: true }));
+					return { ok: true, value: this.value, label: this.options[index].label };
+				}`,
+				[{ value: selection }],
+				true,
+			);
+			const value = remote.value;
+			if (!isRecord(value)) throw new HienaError("internal", "Select script returned unexpected value");
+			if (value.ok !== true) {
+				if (value.reason === "not_select") {
+					throw new HienaError("invalid_arguments", `Element ref is not a select: ${ref}`);
+				}
+				throw new HienaError("invalid_arguments", `Select option not found on ${ref}`);
+			}
+			return {
+				tab: tab.tabId,
+				value: typeof value.value === "string" ? value.value : "",
+				label: typeof value.label === "string" ? value.label : "",
+			};
+		} finally {
+			await this.releaseObject(tab, objectId);
+		}
+	}
+
 	/** Sends a key or key chord to the focused page element. */
 	async press(
-		tabId: string,
+		tabId: string | undefined,
 		keySpec: string,
 		signal?: AbortSignal,
 	): Promise<{ tab: string; url: string; title: string }> {
@@ -689,7 +857,11 @@ export class BrowserController {
 	}
 
 	/** Scrolls the page. */
-	async scroll(tabId: string, direction: "down" | "up" | "top" | "bottom", amount?: number): Promise<{ tab: string }> {
+	async scroll(
+		tabId: string | undefined,
+		direction: "down" | "up" | "top" | "bottom",
+		amount?: number,
+	): Promise<{ tab: string }> {
 		const tab = this.requireTab(tabId);
 		await this.evaluateValue(
 			tab,
@@ -706,7 +878,12 @@ export class BrowserController {
 	}
 
 	/** Waits for a page condition, returning whether it was satisfied before the timeout. */
-	async wait(tabId: string, spec: WaitForSpec, timeoutMs: number, signal?: AbortSignal): Promise<WaitResult> {
+	async wait(
+		tabId: string | undefined,
+		spec: WaitForSpec,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<WaitResult> {
 		const tab = this.requireTab(tabId);
 		const startedAt = Date.now();
 		if (spec.for.kind === "user") {
@@ -788,7 +965,7 @@ export class BrowserController {
 
 	/** Captures a PNG screenshot of the viewport or full page. */
 	async screenshot(
-		tabId: string,
+		tabId: string | undefined,
 		scope: "viewport" | "page",
 	): Promise<{ png: Buffer; width: number; height: number }> {
 		const tab = this.requireTab(tabId);
@@ -822,35 +999,60 @@ export class BrowserController {
 		};
 	}
 
-	/** Returns buffered console entries after a sequence number. */
-	console(
-		tabId: string,
+	/**
+	 * Returns buffered console/log entries after a sequence number. Console API capture is enabled lazily
+	 * because CDP Runtime.enable is observable by hostile pages; browser Log entries are always collected.
+	 */
+	async console(
+		tabId: string | undefined,
 		afterSeq: number,
 		limit: number,
-	): { entries: ConsoleEntry[]; nextSeq: number; truncated: boolean } {
+	): Promise<{
+		entries: ConsoleEntry[];
+		nextSeq: number;
+		truncated: boolean;
+		captureEnabled: true;
+		enabledNow: boolean;
+		note?: string;
+	}> {
 		const tab = this.requireTab(tabId);
+		let enabledNow = false;
+		if (!tab.consoleCaptureEnabled) {
+			await this.send(tab, "Runtime.enable");
+			tab.consoleCaptureEnabled = true;
+			enabledNow = true;
+		}
 		const filtered = tab.consoleEntries.filter((entry) => entry.seq > afterSeq);
 		const entries = filtered.slice(0, limit).map((entry) => ({ ...entry }));
 		const truncated = filtered.length > limit;
 		const last = tab.consoleEntries.at(-1);
-		return { entries, nextSeq: last?.seq ?? afterSeq, truncated };
+		return {
+			entries,
+			nextSeq: last?.seq ?? afterSeq,
+			truncated,
+			captureEnabled: true,
+			enabledNow,
+			...(enabledNow
+				? { note: "Console capture enabled from now on; reload or interact with the page to collect entries." }
+				: {}),
+		};
 	}
 
 	/** Closes one tab (for a shared extension tab this detaches the debugger instead of closing the user's tab). */
-	async closeTab(tabId: string): Promise<{ closed: true }> {
+	async closeTab(tabId: string | undefined): Promise<{ closed: true }> {
 		const tab = this.requireTab(tabId);
 		if (tab.backend === "extension") {
 			if (tab.shareId !== undefined) {
 				this.extensionTabs.delete(tab.shareId);
 				this.options.extension?.detachTab(tab.shareId);
 			}
-			this.removeTab(tabId);
+			this.removeTab(tab.tabId);
 			return { closed: true };
 		}
 		await this.ensureDedicated();
 		const cdp = this.requireCdp();
 		await cdp.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => undefined);
-		this.removeTab(tabId);
+		this.removeTab(tab.tabId);
 		return { closed: true };
 	}
 
@@ -883,13 +1085,12 @@ export class BrowserController {
 				return { ok: false, error: String(error) };
 			}
 		})()`;
-		const evaluated = await this.send(
-			tab,
-			"Runtime.evaluate",
-			{ expression, awaitPromise: true, returnByValue: true },
-			request.timeoutMs,
-		);
-		const value = evaluated.result;
+		const remote = await this.evaluatePage(tab, expression, {
+			awaitPromise: true,
+			byValue: true,
+			timeoutMs: request.timeoutMs,
+		});
+		const value = remote.value;
 		if (!isRecord(value)) throw new HienaError("internal", "Browser fetch returned an unexpected result");
 		if (value.ok !== true) {
 			const errorText = typeof value.error === "string" ? value.error : "browser fetch failed";
@@ -993,6 +1194,7 @@ export class BrowserController {
 	private removeTab(tabId: string): void {
 		const tab = this.tabs.get(tabId);
 		if (tab === undefined) return;
+		if (tab.snapshot !== null) void this.releaseObject(tab, tab.snapshot.elementsObjectId);
 		this.tabs.delete(tabId);
 		this.tabsBySession.delete(tab.sessionId);
 		if (tab.shareId !== undefined) this.extensionTabs.delete(tab.shareId);
@@ -1001,33 +1203,144 @@ export class BrowserController {
 		tab.userWaiters.clear();
 	}
 
-	private requireRef(tab: TabState, ref: string): void {
-		if (tab.snapshot === null || !tab.snapshot.refs.has(ref)) {
+	private requireRef(tab: TabState, ref: string): number {
+		const match = /^e(\d+)$/.exec(ref);
+		if (tab.snapshot === null || !tab.snapshot.refs.has(ref) || match === null) {
 			throw new HienaError("ref_stale", `Element ref is stale or unknown: ${ref}; take a new snapshot`);
 		}
+		return Number(match[1]) - 1;
+	}
+
+	private async releaseObject(tab: TabState, objectId: string): Promise<void> {
+		await this.send(tab, "Runtime.releaseObject", { objectId }).catch(() => undefined);
+	}
+
+	private async refreshFrameTree(tab: TabState): Promise<void> {
+		const tree = await this.send(tab, "Page.getFrameTree");
+		const frameTree = isRecord(tree.frameTree) ? tree.frameTree : null;
+		const frame = frameTree !== null && isRecord(frameTree.frame) ? frameTree.frame : null;
+		if (frame !== null && typeof frame.id === "string") tab.frameId = frame.id;
+	}
+
+	private async ensureIsolatedContext(tab: TabState): Promise<number> {
+		if (tab.isolatedContextId !== null) return tab.isolatedContextId;
+		if (tab.frameId === "") await this.refreshFrameTree(tab);
+		if (tab.frameId === "") throw new HienaError("internal", "Page frame is not available");
+		const created = await this.send(tab, "Page.createIsolatedWorld", { frameId: tab.frameId });
+		const contextId = numberOrNull(created.executionContextId);
+		if (contextId === null) throw new HienaError("internal", "Page isolated world was not created");
+		tab.isolatedContextId = contextId;
+		return contextId;
+	}
+
+	private async evaluatePage(
+		tab: TabState,
+		expression: string,
+		options: { awaitPromise?: boolean; byValue?: boolean; timeoutMs?: number } = {},
+	): Promise<Record<string, unknown>> {
+		const byValue = options.byValue !== false;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const contextId = await this.ensureIsolatedContext(tab);
+			try {
+				const result = await this.send(
+					tab,
+					"Runtime.evaluate",
+					{
+						expression,
+						awaitPromise: options.awaitPromise === true,
+						returnByValue: byValue,
+						contextId,
+					},
+					options.timeoutMs ?? 30000,
+				);
+				throwIfPageException(result);
+				const remote = result.result;
+				return isRecord(remote) ? remote : {};
+			} catch (error) {
+				if (attempt === 0 && isStaleContextError(error)) {
+					tab.isolatedContextId = null;
+					tab.frameId = "";
+					continue;
+				}
+				throw error;
+			}
+		}
+		throw new HienaError("internal", "Page evaluation failed");
+	}
+
+	private async evaluateRemote(tab: TabState, expression: string): Promise<Record<string, unknown>> {
+		return await this.evaluatePage(tab, expression, { byValue: false });
 	}
 
 	private async evaluateValue(tab: TabState, expression: string): Promise<unknown> {
-		const result = await this.send(tab, "Runtime.evaluate", {
-			expression,
-			awaitPromise: true,
-			returnByValue: true,
-		});
-		if (result.exceptionDetails !== undefined && result.exceptionDetails !== null) {
-			const details = result.exceptionDetails as Record<string, unknown>;
-			const exception = isRecord(details.exception) ? details.exception : null;
-			const text =
-				exception !== null && typeof exception.description === "string"
-					? exception.description
-					: typeof details.text === "string"
-						? details.text
-						: "Page script error";
-			throw new HienaError("internal", `Page evaluation failed: ${text.slice(0, 300)}`);
-		}
-		const remote = result.result;
-		if (!isRecord(remote)) return undefined;
+		const remote = await this.evaluatePage(tab, expression, { byValue: true });
 		if ("value" in remote) return remote.value;
 		return undefined;
+	}
+
+	private async callFunctionOn(
+		tab: TabState,
+		objectId: string,
+		functionDeclaration: string,
+		args: Array<{ value: unknown } | { objectId: string }>,
+		byValue: boolean,
+	): Promise<Record<string, unknown>> {
+		try {
+			const result = await this.send(tab, "Runtime.callFunctionOn", {
+				objectId,
+				functionDeclaration,
+				arguments: args,
+				returnByValue: byValue,
+			});
+			throwIfPageException(result);
+			const remote = result.result;
+			return isRecord(remote) ? remote : {};
+		} catch (error) {
+			if (error instanceof HienaError && isStaleContextError(error)) {
+				throw new HienaError("ref_stale", "Element ref is stale; take a new snapshot");
+			}
+			throw error;
+		}
+	}
+
+	private async elementObjectId(tab: TabState, ref: string): Promise<string> {
+		const index = this.requireRef(tab, ref);
+		const snapshot = tab.snapshot;
+		if (snapshot === null) throw new HienaError("ref_stale", `Element ref is stale or unknown: ${ref}`);
+		const remote = await this.callFunctionOn(
+			tab,
+			snapshot.elementsObjectId,
+			"function(index){ return this.elements[index] || null; }",
+			[{ value: index }],
+			false,
+		);
+		const objectId = typeof remote.objectId === "string" ? remote.objectId : null;
+		if (objectId === null) throw new HienaError("ref_stale", `Element ref is stale or unknown: ${ref}`);
+		return objectId;
+	}
+
+	private async elementRect(tab: TabState, ref: string): Promise<{ x: number; y: number }> {
+		const objectId = await this.elementObjectId(tab, ref);
+		try {
+			const remote = await this.callFunctionOn(
+				tab,
+				objectId,
+				`function(){
+					this.scrollIntoView({ block: "center", inline: "center" });
+					const r = this.getBoundingClientRect();
+					return { x: r.left + r.width / 2, y: r.top + r.height / 2, visible: r.width > 0 && r.height > 0 };
+				}`,
+				[],
+				true,
+			);
+			const rect = remote.value;
+			if (!isRecord(rect) || !isFiniteNumber(rect.x) || !isFiniteNumber(rect.y) || rect.visible !== true) {
+				throw new HienaError("ref_stale", `Element ref is stale or not visible: ${ref}`);
+			}
+			return { x: rect.x, y: rect.y };
+		} finally {
+			await this.releaseObject(tab, objectId);
+		}
 	}
 
 	private async readPageInfo(tab: TabState): Promise<{ url: string; title: string }> {
@@ -1530,6 +1843,12 @@ export class BrowserController {
 		if (frame === null) return;
 		const parentId = frame.parentId;
 		if (parentId === undefined || parentId === null) {
+			if (tab.snapshot !== null) {
+				void this.releaseObject(tab, tab.snapshot.elementsObjectId);
+				tab.snapshot = null;
+			}
+			tab.isolatedContextId = null;
+			if (typeof frame.id === "string") tab.frameId = frame.id;
 			if (typeof frame.url === "string") tab.url = frame.url;
 		}
 	}
@@ -1635,6 +1954,70 @@ export class BrowserController {
 		else this.options.onSubresourceBlocked?.(url, info.message);
 		await this.send(tab, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
 	}
+}
+
+function throwIfPageException(response: Record<string, unknown>): void {
+	const detailsRaw = response.exceptionDetails;
+	if (detailsRaw === undefined || detailsRaw === null) return;
+	const details = isRecord(detailsRaw) ? detailsRaw : null;
+	const exception = details !== null && isRecord(details.exception) ? details.exception : null;
+	const text =
+		exception !== null && typeof exception.description === "string"
+			? exception.description
+			: details !== null && typeof details.text === "string"
+				? details.text
+				: "Page script error";
+	throw new HienaError("internal", `Page evaluation failed: ${text.slice(0, 300)}`);
+}
+
+function isStaleContextError(error: unknown): boolean {
+	if (!(error instanceof HienaError)) return false;
+	return /Cannot find (?:context|object)|Could not find object|Execution context was destroyed|Inspected target navigated|No frame with given id|Frame with the given id was not found|Invalid object id/i.test(
+		error.message,
+	);
+}
+
+function buildHeadlessUserAgentOverride(version: Record<string, unknown>): UserAgentOverride | null {
+	const raw = typeof version.userAgent === "string" ? version.userAgent : "";
+	const userAgent = raw.replace(/HeadlessChrome\//g, "Chrome/");
+	if (raw === userAgent || !/Chrome\/[\d.]+/.test(userAgent)) return null;
+	const fullVersion = /Chrome\/([\d.]+)/.exec(userAgent)?.[1] ?? "120.0.0.0";
+	const major = fullVersion.split(".")[0] ?? "120";
+	const isMac = userAgent.includes("Macintosh");
+	const isWindows = userAgent.includes("Windows");
+	const platform = isMac ? "macOS" : isWindows ? "Windows" : "Linux";
+	const navigatorPlatform = isMac ? "MacIntel" : isWindows ? "Win32" : "Linux x86_64";
+	return {
+		userAgent,
+		platform: navigatorPlatform,
+		metadata: {
+			brands: [
+				{ brand: "Google Chrome", version: major },
+				{ brand: "Not/A)Brand", version: "8" },
+				{ brand: "Chromium", version: major },
+			],
+			fullVersionList: [
+				{ brand: "Google Chrome", version: fullVersion },
+				{ brand: "Not/A)Brand", version: "8.0.0.0" },
+				{ brand: "Chromium", version: fullVersion },
+			],
+			platform,
+			platformVersion: isMac ? "15.0.0" : isWindows ? "10.0.0" : "6.0.0",
+			architecture: process.arch === "arm64" ? "arm" : "x86",
+			model: "",
+			mobile: false,
+			bitness: "64",
+			wow64: false,
+		},
+	};
+}
+
+function scopeDeniedFromNavGuard(blocked: BlockedNavigation): HienaError {
+	return new HienaError("scope_denied", blocked.message, {
+		reason: blocked.reason === "private_address" ? "private_address" : "redirect_blocked",
+		url: blocked.url,
+		blockedUrl: blocked.url,
+	});
 }
 
 function scopeDeniedFromBlocked(blocked: BlockedNavigation): HienaError {
@@ -1751,10 +2134,6 @@ function formatRemoteObject(value: unknown): string {
 		if (typeof value.type === "string") return value.type;
 	}
 	return String(value);
-}
-
-function escapeAttr(value: string): string {
-	return value.replace(/["\\]/g, "");
 }
 
 function parseKeySpec(spec: string): { key: string; code: string; keyCode: number; modifiers: number; text?: string } {

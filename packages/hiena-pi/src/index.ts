@@ -1,6 +1,6 @@
 // Pi extension registering Hiena tools; all policy and storage lives in the Hiena service.
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import {
 	callServiceTool,
 	controlService,
@@ -13,7 +13,7 @@ import {
 } from "@pi-hiena/core";
 import { Type } from "typebox";
 import { formatToolAction } from "./side-panel.ts";
-import { HIENA_INSTRUCTIONS, TOOLS } from "./tools.ts";
+import { HIENA_INSTRUCTIONS, PI_TOOLS, SCOPE_ADD_TOOL, TOOLS } from "./tools.ts";
 import {
 	applyHienaUi,
 	type HienaScopeSummary,
@@ -92,7 +92,7 @@ export default function hiena(pi: ExtensionAPI): void {
 		requestUiRender = await refreshHienaUi(ctx, uiState);
 		if (uiState.strict === true) {
 			// Strict profile: expose only Hiena tools (no built-in bash/read/write/edit/MCP tools).
-			pi.setActiveTools(TOOLS.map((tool) => tool.name));
+			pi.setActiveTools(PI_TOOLS.map((tool) => tool.name));
 		}
 	});
 	pi.on("agent_start", () => {
@@ -188,7 +188,106 @@ export default function hiena(pi: ExtensionAPI): void {
 			}
 		},
 	});
-	for (const spec of TOOLS) {
+	const runScopeAdd = async (
+		params: unknown,
+		signal: AbortSignal | undefined,
+		ctx: ExtensionToolContext,
+	): Promise<{
+		content: Array<{ type: "text"; text: string }>;
+		details: JsonValue;
+		structuredContent: JsonValue;
+		isError?: boolean;
+	}> => {
+		const scopeAddError = (code: string, message: string, extra: Record<string, unknown> = {}) => {
+			const details = { code, message, ...extra } as JsonValue;
+			return {
+				content: [{ type: "text" as const, text: formatToolError(code, message) }],
+				details,
+				structuredContent: details,
+				isError: true,
+			};
+		};
+		const record =
+			typeof params === "object" && params !== null && !Array.isArray(params)
+				? (params as Record<string, unknown>)
+				: null;
+		const rawTargets = record?.targets;
+		if (
+			!Array.isArray(rawTargets) ||
+			rawTargets.length === 0 ||
+			rawTargets.length > 50 ||
+			rawTargets.some((entry) => typeof entry !== "string")
+		) {
+			return scopeAddError("invalid_arguments", "targets must be a non-empty array of up to 50 strings");
+		}
+		const targets = rawTargets.map((entry) => (entry as string).trim()).filter((entry) => entry !== "");
+		if (targets.length === 0) return scopeAddError("invalid_arguments", "No scope targets provided");
+		const reason = typeof record?.reason === "string" ? record.reason.trim().slice(0, 300) : "";
+		let parsed: ReturnType<typeof parseScopeSpecs>;
+		try {
+			parsed = parseScopeSpecs(targets);
+		} catch (error) {
+			return scopeAddError("invalid_arguments", error instanceof Error ? error.message : String(error));
+		}
+		if (!ctx.hasUI) {
+			return scopeAddError(
+				"invalid_arguments",
+				"scope_add requires interactive user confirmation; use /hiena-scope <targets> or `hiena scope add` instead",
+			);
+		}
+		const message = [
+			"Model meminta menambahkan target berikut ke scope engagement aktif:",
+			"",
+			...targets.map((target) => `- ${target}`),
+			...(reason === "" ? [] : ["", `Alasan: ${reason}`]),
+			"",
+			"Setujui? Tidak ada perubahan scope bila ditolak.",
+		].join("\n");
+		const approved = await ctx.ui.confirm(
+			"Hiena: tambah scope?",
+			message,
+			signal === undefined ? undefined : { signal },
+		);
+		if (!approved) {
+			const messageText = "Scope addition denied by user; no rules were added.";
+			const details = {
+				code: "scope_denied",
+				message: messageText,
+				approved: false,
+				rulesAdded: 0,
+				targets,
+			} as JsonValue;
+			return {
+				content: [{ type: "text" as const, text: formatToolError("scope_denied", messageText) }],
+				details,
+				structuredContent: details,
+				isError: true,
+			};
+		}
+		const saved = await saveScopeSpecs(targets, "pi: model scope request approved by user", ctx);
+		if (!saved) return scopeAddError("internal", "Scope change was not saved");
+		requestUiRender = await refreshHienaUi(ctx, uiState);
+		let scope: HienaScopeSummary;
+		try {
+			scope = await getScopeSummary();
+		} catch (error) {
+			return scopeAddError("internal", error instanceof Error ? error.message : String(error));
+		}
+		const details = {
+			approved: true,
+			targets,
+			rulesAdded: parsed.rules.length,
+			scopeRevision: scope.revision,
+			hasPrivateHost: parsed.hasPrivateHost,
+		} as JsonValue;
+		return {
+			content: [{ type: "text" as const, text: JSON.stringify(details) }],
+			details,
+			structuredContent: details,
+		};
+	};
+
+	for (const spec of PI_TOOLS) {
 		pi.registerTool({
 			name: spec.name,
 			label: spec.label,
@@ -197,7 +296,8 @@ export default function hiena(pi: ExtensionAPI): void {
 			outputSchema: Type.Any(),
 			...(spec.guidelines === undefined ? {} : { promptGuidelines: spec.guidelines }),
 			promptSnippet: spec.description.split(".")[0],
-			execute: async (toolCallId, params, signal) => {
+			execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+				if (spec.name === SCOPE_ADD_TOOL.name) return await runScopeAdd(params, signal, ctx);
 				const outcome = await callServiceTool(spec.name, params, {
 					...(signal === undefined ? {} : { signal }),
 					toolCallId,
@@ -235,4 +335,4 @@ function toJsonValue(value: Record<string, unknown>): JsonValue {
 	return value as JsonValue;
 }
 
-export { TOOLS };
+export { PI_TOOLS, SCOPE_ADD_TOOL, TOOLS };

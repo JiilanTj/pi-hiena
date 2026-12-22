@@ -23,8 +23,9 @@ Phase 6 adds the network-none container sandbox tool `sandbox_exec`, the strict 
 (`hiena strict`), security review findings ([security-review.md](security-review.md)), and the Tauri deferral
 decision (D24). Phase 7 remains planned for human-in-the-loop E2E checks. Additional fork tooling (2026-12-23):
 `pihiena` launcher with isolated profile, Hiena TUI header/theme/side panel (D25-D29), any-method default scope
-rules (D28), and the `knowledge_grabber` research tool with curated cards plus allowlisted live CVE/CWE/CAPEC/
-KEV/OSV/EPSS lookups (D30). The documents here are the binding plan and rules; the upstream Pi docs stay in
+rules (D28), the `knowledge_grabber` research tool with curated cards plus allowlisted live CVE/CWE/CAPEC/
+KEV/OSV/EPSS lookups (D30), and the dedicated Hiena browser flow with optional tabs, broader interaction, and a
+natural Chrome profile (D31). The documents here are the binding plan and rules; the upstream Pi docs stay in
 `README.md` and `packages/*/docs`.
 
 ## Reading path
@@ -66,13 +67,20 @@ When the engagement scope is empty, paste your bug-bounty brief (details + scope
 The Hiena extension deterministically extracts URL/wildcard/IP/domain targets and opens an editor; review/edit
 the allow list and save (with an explicit confirmation if local/private hosts are included). Scope is recorded as
 a user action, then the agent runs and can read it via `scope_status`. Later additions use `/hiena-scope <targets>`
-(or `hiena scope add` for detailed methods/paths). You can also pre-seed rules non-interactively:
+(or `hiena scope add` for detailed methods/paths); in the Pi TUI the model can also call `scope_add` to propose
+targets, which always opens a confirmation dialog and changes nothing unless you approve (D32). You can also
+pre-seed rules non-interactively:
 
 ```bash
 pihiena --scope example.com --scope '*.example.com' --model provider/model-id
 pihiena --scope http://127.0.0.1:8080 --allow-private
 pihiena --engagement my-bounty --scope https://app.example.com/api
 ```
+
+Browser work uses Hiena's own dedicated headed Chrome: the agent calls `browser_navigate`/`browser_open`
+directly, `tab` is optional (active tab by default), and no personal-Chrome extension pairing or mitmdump setup is
+needed. The dedicated profile starts with natural Chrome flags and no page-visible Hiena markers or default CDP
+Runtime console capture; the personal-Chrome extension remains optional.
 
 The Hiena extension adds a branded header (engagement, scope revision, allow/deny counts, strict/private state,
 and hints), a full-height right side panel in fullscreen mode, a footer status line, working/thinking labels,
@@ -83,7 +91,8 @@ never headers or bodies). It appears when the terminal is at least 110 columns w
 explicit `methods` list now allow any HTTP method, including `POST`/`PUT`/`PATCH`/`DELETE` (D28); scope targets
 remain default-deny and user-mutated. Pi sessions and auth live under `$HIENA_HOME/agent`; Pi's startup resource
 listing and update banners are hidden in `pihiena`. Existing engagements/scopes are reused. The model has no
-scope-mutation tool; scope changes always require a user action and are audited. `pihiena -- --help` forwards
+direct scope-mutation tool; `scope_add` only proposes targets and requires explicit user confirmation, so scope
+changes always require a user action and are audited. `pihiena -- --help` forwards
 help to Pi.
 
 ## What Hiena adds
@@ -93,8 +102,11 @@ and the agent process:
 
 - **Scope engine**: a default-deny engagement policy checked in the service before every active network action,
   including redirects and resolved addresses.
-- **Browser**: a dedicated Chrome profile per engagement driven over CDP, with automatic network capture, plus
-  personal-Chrome mode through an MV3 extension that shares individual tabs with explicit user consent.
+- **Browser**: Hiena's own dedicated headed Chrome profile per engagement, started automatically and driven over
+  CDP with optional tabs, snapshot/click/hover/type/select/press/scroll/wait/screenshot/console/history tools,
+  automatic network capture, isolated-world scripts with no DOM markers, and natural Chrome startup flags
+  (D31). Personal-Chrome mode remains optional through an MV3 extension sharing individual tabs with explicit
+  user consent; the agent does not need pairing or mitmdump for Hiena's browser.
 - **Traffic store**: captured flows from the browser, an optional mitmproxy sidecar, and Hiena's own HTTP client,
   with content-addressed artifacts and fixed redaction on every model-visible path.
 - **Replay and diff**: resend a stored request with overrides, raw or from a browser tab, and compare responses

@@ -457,7 +457,7 @@ unsandboxed bash/file tools. macOS has no supported `sandbox-exec` isolation gua
 separate container/VM boundary; on macOS the practical local runner is a container runtime.
 
 **Decision:** Add a local container sandbox runner (`packages/hiena-core/src/sandbox/runner.ts`) invoked by the
-model tool `sandbox_exec` (shared tool catalog; 31 tools after `knowledge_grabber`). The runner uses the user-installed `docker` CLI
+model tool `sandbox_exec` (shared tool catalog; 34 tools after `knowledge_grabber` and the D31 browser tools). The runner uses the user-installed `docker` CLI
 (override `HIENA_CONTAINER_RUNTIME`) with a locally available image (default `alpine:3.20`, override
 `HIENA_SANDBOX_IMAGE`) and `--pull=never` so it never pulls images from the network. Each command runs as
 `sh -lc <command>` inside a fresh container with: `--network none` (no egress at all; the canary listener test
@@ -665,3 +665,71 @@ Mobile/Desktop/AI-red-team/Web3 execution tools or lab benchmarks yet.
 **Consequences:** agents can pull focused guidance and live CVE/CWE/CAPEC/KEV/OSV/EPSS context on demand while
 offline/curated cards still work without network; live endpoints are allowlisted and bounded so the tool cannot
 become arbitrary SSRF or exfiltrate target data; docs record the source coverage and limits.
+
+
+## D31 — Dedicated Hiena browser: no pairing needed, broader interaction, natural profile
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The browser flow was confusing: the agent asked for personal Chrome extension pairing/sharing and
+mitmproxy even though Hiena already owns a dedicated Chrome profile. The user wants Hiena to have its own browser
+that the agent can drive freely (new tab, open URL, inspect, click elements, type, hover, select, navigate history,
+etc.) without looking like an automation harness to target sites.
+
+**Decision:** Keep the dedicated per-engagement Chrome profile as the default and only required agent browser (D5).
+`browser_open`/`browser_navigate` start it automatically; no extension pairing, shared tab, or mitmdump is needed
+for browser work. The personal-Chrome extension (D18) remains an optional user mode, not part of the model's
+browser instructions.
+- **Tool usability:** `tab` is optional on every browser tool and defaults to the active tab; `browser_navigate`
+  opens a tab when none exists; `browser_open` always opens a new tab. Add `browser_hover`, `browser_select`
+  (by option value or label), and `browser_history` (`back`/`forward`/`reload`); extend `browser_click` with
+  optional `button` and `clickCount`; snapshot results include `url`/`title` and bounded `<select>` option labels
+  in actionable lines. The shared catalog is now 34 tools.
+- **Natural browser profile:** launch the user's installed Chrome with `--disable-blink-features=AutomationControlled`
+  (verified `navigator.webdriver === false`) and a normal 1440x900 window. In headless test/CI mode only, apply a
+  Chrome UA/userAgentMetadata override (no `HeadlessChrome`), a 1440x900 screen/2x DPR emulation, and keep WebGL
+  enabled. Hiena's page scripts and snapshots run in an isolated JavaScript world; snapshot refs are CDP remote
+  object handles with **no DOM attributes or page-visible markers** (`data-hiena-ref` is removed). Do not patch
+  native page functions or inject main-world init scripts. Do not enable the CDP `Runtime` domain by default
+  (avoiding the known `Runtime.enable` console-serialization detection signal); `browser_console` enables console
+  API capture for that tab on first use and says capture starts then, while `Log` domain entries remain enabled.
+- **Security unchanged:** scope/Fetch guard, rate limits, redaction, audit, and no-model-scope-tool rules still
+  apply to all browser navigations and actions; isolated worlds only keep Hiena's own DOM queries out of page
+  hooks and remove markers. There is still no arbitrary `browser_eval`, cookie/storage read, or raw secret tool;
+  snapshots/console output remain untrusted target data. Page-context fetch for `http_send` browser auth and tab
+  replay also runs in the isolated world with the browser's cookies.
+
+**Consequences:** the agent can open Hiena's own browser and drive normal pages with one optional-tab flow, and
+targets no longer see obvious Hiena markers or default CDP Runtime serialization; console messages before the
+first `browser_console` call are not captured (reload/interact after enabling). This reduces simple automation
+signals but does not guarantee bypassing advanced anti-bot fingerprinting or CAPTCHA; users can still interact
+manually in the headed window for login/MFA/CAPTCHA.
+
+
+## D32 — `scope_add`: model-proposed scope additions with mandatory user confirmation (Pi extension)
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The user wanted Hiena to be able to add a missing target (for example an authorized practice
+target) without stopping the agent turn, while the binding security rule is that scope is never model-settable
+(D4/D25/security.md). A prompt-injected page must not be able to widen authorization.
+
+**Decision:** Add a Pi-extension-only tool `scope_add({ targets, reason? })` that lets the model *propose*
+allow targets but never mutate scope directly:
+- The extension validates targets with `parseScopeSpecs`, rejects missing interactive UI, and shows the exact
+  target list and reason in `ctx.ui.confirm` ("Hiena: tambah scope?"). Any denial/abort/no-UI leaves scope
+  unchanged.
+- Only after explicit user approval does the trusted Pi extension call the existing user-only service control
+  action `scope_add_allow` with note `pi: model scope request approved by user`; the service still commits the
+  new scope revision and audits `scope_revision_created` with actor `user`. Private/local targets still trigger
+  the existing second `allowPrivateAddresses` confirmation.
+- The service tool catalog and standalone Durable runtime gain no scope tool; there is still no service tool or
+  control action the model can call to change scope or select an engagement. Shared `TOOLS` stay at 34; the Pi
+  extension exposes 35 tools including `scope_add`. `scope_add` is not available in `hiena run`/`hiena chat`
+  (users there use `hiena scope ...`; a future runtime equivalent would need its own approval-gated decision).
+
+**Consequences:** Hiena can ask to add an authorized target during a turn instead of dead-ending, and the user
+approves the exact targets in the TUI with one confirmation; prompt-injected pages or model errors cannot widen
+scope without that user action. Denied `scope_add` prompts remain a local UI event (not a service `tool_call`);
+approved changes are audited as user scope revisions. This resolves the earlier D25 limitation for the interactive
+Pi extension without making scope model-settable.
