@@ -15,9 +15,17 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CliIo, runCli } from "../src/cli.ts";
 
-function captureIo(): { io: CliIo; stdout: () => string; stderr: () => string } {
+function captureIo(): {
+	io: CliIo;
+	stdout: () => string;
+	stderr: () => string;
+	setStdin: (value: string) => void;
+	setAsk: (answers: string[]) => void;
+} {
 	let out = "";
 	let err = "";
+	let stdin = "";
+	const answers: string[] = [];
 	return {
 		io: {
 			stdout: (text) => {
@@ -26,10 +34,17 @@ function captureIo(): { io: CliIo; stdout: () => string; stderr: () => string } 
 			stderr: (text) => {
 				err += text;
 			},
-			readStdin: async () => "",
+			readStdin: async () => stdin,
+			ask: async () => answers.shift(),
 		},
 		stdout: () => out,
 		stderr: () => err,
+		setStdin: (value) => {
+			stdin = value;
+		},
+		setAsk: (list) => {
+			answers.splice(0, answers.length, ...list);
+		},
 	};
 }
 
@@ -233,6 +248,96 @@ describe("hiena CLI", () => {
 			} finally {
 				check.close();
 			}
+		} finally {
+			await server.close();
+		}
+	});
+
+	it("manages credentials, approvals, and the inspector through CLI control commands", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-cli-phase3-"));
+		tempDirs.push(dir);
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "phase3-test");
+		const secrets = new Map<string, string>();
+		const keychainRunner = (_command: string, args: string[]) => {
+			const flag = (name: string) => {
+				const index = args.indexOf(name);
+				return index === -1 ? undefined : args[index + 1];
+			};
+			const command = args[0];
+			if (command === "find-generic-password") {
+				const secret = secrets.get(flag("-a") ?? "");
+				return secret === undefined
+					? { status: 44, stdout: "", stderr: "could not be found" }
+					: { status: 0, stdout: `${secret}\n`, stderr: "" };
+			}
+			if (command === "add-generic-password") {
+				secrets.set(flag("-a") ?? "", flag("-w") ?? "");
+				return { status: 0, stdout: "", stderr: "" };
+			}
+			if (command === "delete-generic-password") {
+				secrets.delete(flag("-a") ?? "");
+				return { status: 0, stdout: "", stderr: "" };
+			}
+			return { status: 1, stdout: "", stderr: "unknown command" };
+		};
+		const service = new HienaService({ paths, mitmdumpPath: "/nonexistent/mitmdump", keychainRunner });
+		const server = await startServiceServer(service, paths);
+		try {
+			const approvalShow = captureIo();
+			expect(await runCli(["approval", "show"], approvalShow.io)).toBe(0);
+			expect(JSON.parse(approvalShow.stdout())).toEqual({ tools: [] });
+			const approvalSet = captureIo();
+			expect(
+				await runCli(["approval", "set", "--tool", "scope_status", "--tool", "finding_verify"], approvalSet.io),
+			).toBe(0);
+			expect(JSON.parse(approvalSet.stdout())).toEqual({ tools: ["scope_status", "finding_verify"] });
+			const approvalShow2 = captureIo();
+			expect(await runCli(["approval", "show"], approvalShow2.io)).toBe(0);
+			expect(JSON.parse(approvalShow2.stdout())).toEqual({ tools: ["scope_status", "finding_verify"] });
+			const approvalClear = captureIo();
+			expect(await runCli(["approval", "clear"], approvalClear.io)).toBe(0);
+			expect(JSON.parse(approvalClear.stdout())).toEqual({ tools: [] });
+
+			const credAdd = captureIo();
+			credAdd.setStdin('{"headers":{"Authorization":"Bearer cli-secret"}}');
+			expect(await runCli(["credential", "add", "api"], credAdd.io)).toBe(0);
+			expect(JSON.parse(credAdd.stdout())).toEqual({ name: "api", headerNames: ["Authorization"] });
+			expect(credAdd.stdout()).not.toContain("cli-secret");
+			expect(credAdd.stderr()).toContain("credential headers");
+			expect(secrets.size).toBe(1);
+			const credList = captureIo();
+			expect(await runCli(["credential", "list"], credList.io)).toBe(0);
+			expect(JSON.parse(credList.stdout())).toEqual({ credentials: ["api"] });
+			const credRemove = captureIo();
+			expect(await runCli(["credential", "remove", "api"], credRemove.io)).toBe(0);
+			expect(JSON.parse(credRemove.stdout())).toEqual({ removed: true });
+			expect(secrets.size).toBe(0);
+			const credBad = captureIo();
+			credBad.setStdin("bad input");
+			expect(await runCli(["credential", "add", "x"], credBad.io)).toBe(1);
+			expect(credBad.stderr()).toContain("Error [invalid_arguments]");
+
+			const inspectorStart = captureIo();
+			expect(await runCli(["inspector", "start", "--port", "0"], inspectorStart.io)).toBe(0);
+			const match = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/.exec(inspectorStart.stdout());
+			expect(match).not.toBeNull();
+			const inspectorUrl = match?.[0] as string;
+			const page = await fetch(inspectorUrl);
+			expect(page.status).toBe(200);
+			expect(await page.text()).toContain("Hiena Inspector");
+			const inspectorStatus = captureIo();
+			expect(await runCli(["inspector", "status"], inspectorStatus.io)).toBe(0);
+			expect(JSON.parse(inspectorStatus.stdout())).toMatchObject({ running: true });
+			const inspectorStop = captureIo();
+			expect(await runCli(["inspector", "stop"], inspectorStop.io)).toBe(0);
+			expect(JSON.parse(inspectorStop.stdout())).toEqual({ stopped: true });
+
+			const runWithoutModel = captureIo();
+			expect(await runCli(["run", "hello"], runWithoutModel.io)).toBe(1);
+			expect(runWithoutModel.stderr()).toContain("Specify --model");
 		} finally {
 			await server.close();
 		}

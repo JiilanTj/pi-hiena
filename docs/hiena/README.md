@@ -4,12 +4,14 @@ Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). 
 Chrome, captured HTTP traffic, scope-checked request replay and diffing, evidence capture, and findings that need
 a reproducible validation before they count as verified.
 
-Status (2026-12-22): phases 1-2 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
+Status (2026-12-22): phases 1-3 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
 and `apps/hiena` (store, scope engine, guarded HTTP, dedicated Chrome/CDP, flows, replay/diff,
 evidence/findings/verify, audit, service socket, Pi extension, CLI, tests). Phase 2 adds the mitmproxy sidecar
 with HTTP/WebSocket capture, `flow_messages`, `proxy_status`, CA commands, `browser.subresourcePolicy:
-"block_outside"`, drop accounting, and `hiena gc`. Phases 3-6 remain planned. The documents here are the
-binding plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
+"block_outside"`, drop accounting, and `hiena gc`. Phase 3 adds the standalone Durable runtime (`hiena run` /
+`hiena chat` with approval gates), the loopback read-only web inspector, macOS Keychain credential profiles,
+and the personal-Chrome MV3 extension bridge (`hiena chrome pair`). Phases 4-6 remain planned. The documents
+here are the binding plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
 
 ## Reading path
 
@@ -33,14 +35,17 @@ and the agent process:
 
 - **Scope engine**: a default-deny engagement policy checked in the service before every active network action,
   including redirects and resolved addresses.
-- **Browser**: a dedicated Chrome profile per engagement driven over CDP, with automatic network capture. Later,
-  a personal-Chrome mode through an MV3 extension that shares individual tabs with explicit user consent.
+- **Browser**: a dedicated Chrome profile per engagement driven over CDP, with automatic network capture, plus
+  personal-Chrome mode through an MV3 extension that shares individual tabs with explicit user consent.
 - **Traffic store**: captured flows from the browser, an optional mitmproxy sidecar, and Hiena's own HTTP client,
   with content-addressed artifacts and fixed redaction on every model-visible path.
 - **Replay and diff**: resend a stored request with overrides, raw or from a browser tab, and compare responses
   deterministically.
 - **Evidence and findings**: immutable evidence records, findings with explicit status transitions, and
   `finding_verify` as the only way for the model to mark a finding verified.
+- **Credentials**: macOS Keychain profiles injected at send time; model context, logs, and audit see only names.
+- **Standalone runtime and inspector**: durable engagement conversations on Durable with configurable approval
+  gates, plus a loopback read-only web inspector behind a per-run token.
 - **Audit**: every tool call, scope change, active request, credential use, evidence and finding transition.
 
 ## Layout
@@ -48,11 +53,11 @@ and the agent process:
 New work lives in fork-owned paths. Upstream packages are not renamed or restructured.
 
 ```text
-packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, service (phases 1-2)
+packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, credentials, inspector, service
   sidecars/mitmproxy/addon.py        mitmproxy addon (Python) shipped with hiena-core (phase 2)
-packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (phases 1-2)
-apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, later standalone app and web UI
-extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (planned phase 3)
+packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (shared schemas in src/tools.ts)
+apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, durable standalone runtime (run/chat)
+extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
 docs/hiena/                          this documentation
 ```
 

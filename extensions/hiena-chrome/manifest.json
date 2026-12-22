@@ -1,0 +1,15 @@
+{
+	"manifest_version": 3,
+	"name": "Hiena Chrome Bridge",
+	"version": "0.1.0",
+	"description": "Share explicitly chosen tabs with the local Hiena bug-hunting service over a loopback WebSocket.",
+	"permissions": ["debugger", "storage", "tabs"],
+	"action": {
+		"default_title": "Hiena Chrome Bridge",
+		"default_popup": "popup.html"
+	},
+	"background": {
+		"service_worker": "background.js",
+		"type": "module"
+	}
+}

@@ -42,8 +42,26 @@ Tables below are the phase 1 minimum; later phases add columns/tables through ex
 ### `meta`
 
 Key/value engagement metadata: `schema_version`, `engagement_id`, `name`, `created_at`, and JSON settings
-(`config_json`: proxy toggle defaults, browser defaults, redaction extras). The engagement name is a label;
-policy lives in `scope_revisions`.
+(`config_json`: proxy toggle defaults, browser defaults, redaction extras). Schema version 2 adds the
+`credential_profiles` table and the `approval_tools` meta key (JSON array of tool names or `["*"]` gated by the
+standalone runtime's approval hook, user-managed via `hiena approval`). The engagement name is a label; policy
+lives in `scope_revisions`.
+
+### `credential_profiles`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `name` | TEXT PK | profile name matching `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` |
+| `created_at` | INTEGER | epoch ms |
+
+Only profile names are stored here; the header secret (JSON `{"headers":[[name,value],...]}`) lives in the macOS
+Keychain as a generic password with service `hiena` and account `<engagement_id>/<name>`. The model has no tool
+that reads this table; the service resolves a profile only while sending a credentialed `http_send` or
+`flow_replay` and audits `credential_used` with the name only.
+
+The standalone Durable runtime stores its tables in the same `hiena.sqlite` under the table prefix `durable`
+(e.g. `durable_conversations`, `durable_entries`, `durable_tasks`, `durable_submissions`), created by
+`@earendil-works/pi-durable`; Hiena's own tables keep their unprefixed names.
 
 ### `scope_revisions`
 
@@ -198,7 +216,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |
@@ -323,6 +341,8 @@ Applied at every model-visible boundary (tool text, details, errors, console out
   in a later schema version after a decision.
 - Auth headers injected by credential profiles never appear in any tool argument echo, audit arg, flow preview,
   or error; only the profile name appears (`credential_used` audit detail).
+- Inspector API responses and HTML go through the same redacting presenter; the inspector never returns raw
+  header values or credential material.
 - Storage remains raw for inherit replay and evidence; CLI `hiena export --raw` is the only path returning raw
   data and is audited with actor `user`. Default exports redact.
 

@@ -25,7 +25,7 @@ import type {
 	ValidationRecord,
 } from "./types.ts";
 
-const SCHEMA_VERSION = "1";
+const SCHEMA_VERSION = "2";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -150,6 +150,11 @@ CREATE TABLE IF NOT EXISTS validations (
 	detail TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS credential_profiles (
+	name TEXT PRIMARY KEY,
+	created_at INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS audit_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	at INTEGER NOT NULL,
@@ -192,6 +197,7 @@ export class HienaStore {
 		db.exec(SCHEMA_SQL);
 		const store = new HienaStore(db);
 		if (store.getMeta("schema_version") === undefined) store.setMeta("schema_version", SCHEMA_VERSION);
+		else if (store.getMeta("schema_version") !== SCHEMA_VERSION) store.setMeta("schema_version", SCHEMA_VERSION);
 		return store;
 	}
 
@@ -399,6 +405,51 @@ export class HienaStore {
 	/** Deletes an artifact row (file removal is the caller's job). */
 	deleteArtifactRow(hash: string): void {
 		this.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(hash);
+	}
+
+	/** Tools that require user approval in the standalone runtime (engagement meta, user-managed). */
+	getApprovalTools(): string[] {
+		const raw = this.getMeta("approval_tools");
+		if (raw === undefined) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (Array.isArray(parsed)) return parsed.filter((item): item is string => typeof item === "string");
+		} catch {
+			// treat corrupt value as empty
+		}
+		return [];
+	}
+
+	/** Sets the approval-gated tool list. */
+	setApprovalTools(tools: string[]): void {
+		this.setMeta("approval_tools", JSON.stringify([...new Set(tools)]));
+	}
+
+	/** Records a credential profile name (its secret lives only in the macOS Keychain). */
+	addCredentialProfile(name: string): void {
+		this.db
+			.prepare("INSERT INTO credential_profiles(name, created_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING")
+			.run(name, Date.now());
+	}
+
+	/** Returns whether a credential profile name exists for this engagement. */
+	hasCredentialProfile(name: string): boolean {
+		const row = this.db.prepare("SELECT 1 AS present FROM credential_profiles WHERE name = ?").get(name) as
+			| Row
+			| undefined;
+		return row !== undefined;
+	}
+
+	/** Lists credential profile names (never secrets) for this engagement. */
+	listCredentialProfiles(): string[] {
+		const rows = this.db.prepare("SELECT name FROM credential_profiles ORDER BY name ASC").all() as Row[];
+		return rows.map((row) => stringField(row, "name"));
+	}
+
+	/** Removes a credential profile name; returns whether it existed. */
+	removeCredentialProfile(name: string): boolean {
+		const result = this.db.prepare("DELETE FROM credential_profiles WHERE name = ?").run(name);
+		return Number(result.changes) > 0;
 	}
 
 	getFlow(id: string): FlowRecord | undefined {

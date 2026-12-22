@@ -14,7 +14,7 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 | 0 | Design | `docs/hiena/*`, AGENTS.md rules, fork README notice (done) |
 | 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI (implemented 2026-12-22) |
 | 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking (implemented 2026-12-22) |
-| 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates |
+| 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates (implemented 2026-12-22) |
 | 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples |
 | 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export |
 | 6 | Isolation and macOS hardening | Sandboxed shell/VM execution for untrusted work, strict profile, packaging |
@@ -123,6 +123,24 @@ proxy crash does not take the service down; dropped capture is reported without 
 listed/capped/redacted; proxy capture does not bypass scope for `http_send`/`flow_replay`/browser navigation.
 
 ## Phase 3: standalone app, inspector, credentials, personal Chrome
+
+Status: implemented 2026-12-22. Implementation notes: `hiena run`/`hiena chat` open a Durable `Harness` over the
+engagement's `hiena.sqlite` with table prefix `durable` and one root conversation per engagement (model catalog from
+`@earendil-works/pi-ai` built-in providers, `--model provider/modelId` or `HIENA_MODEL`); approval-gated tools are
+configured by the user with `hiena approval set --tool <name>|--tool '*'` (empty by default) and persist as
+engagement meta `approval_tools`; a `beforeTool` hook parks gated calls on the `hiena.approval` signal (keyed by
+tool name plus a hash of arguments, 24 h expiry) and `waitForSettled` prompts the CLI (or `--yes`), including
+rediscovered parking tasks after a restart. Credential profiles use the macOS `security` CLI (service `hiena`,
+account `<engagementId>/<name>`, secrets entered on stdin, never in `hiena` argv; the `security` subprocess still
+receives the value in its own argv, a documented platform caveat); profile names live in SQLite table
+`credential_profiles`. The inspector is a dependency-free Node loopback server (`127.0.0.1`, default port 8787,
+port 0 supported) serving redacted read-only JSON and a vanilla HTML page; the token is generated per run and may
+be passed as query (sets an HttpOnly SameSite=Strict cookie), bearer header, or cookie. The Chrome extension
+bridge is a dependency-free RFC6455 loopback WebSocket server (default port 7633) with 10-minute one-time pairing
+codes, hashed per-install tokens in `$HIENA_HOME/chrome-clients.json` (0600), and per-tab `chrome.debugger`
+sharing; the browser controller attaches lazily and maps shared tabs onto the same `tab_*` handles. Tests cover
+durable persistence/restart, approval allow/deny/restart, credential injection/redaction, inspector auth/redaction,
+and extension pairing/tab sharing (with a local WebSocket test client).
 
 Deliverables:
 

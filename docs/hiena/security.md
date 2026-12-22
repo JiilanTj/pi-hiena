@@ -92,9 +92,15 @@ profile value, browser storage secret, Keychain item, or CA key. Browser session
 `http_send` with `auth: { kind: "browser", tab }` and `flow_replay` with `transport: "tab"` make the browser
 attach cookies itself; the model supplies only headers and body fields. `flow_replay` with `transport: "raw"`
 reuses stored raw headers (including cookies the model cannot see) and applies overrides; the model can remove or
-replace a header by name or add new literal headers, never read the old value. Credential profiles (phase 3)
-store values in the macOS Keychain and are injected by the service at send time; the model sees only the profile
-name.
+replace a header by name or add new literal headers, never read the old value. Credential profiles store values
+in the macOS Keychain (generic password, service `hiena`, account `<engagementId>/<name>`) and are injected by the
+service at send time; the model sees only the profile name. `http_send` with `auth: { kind: "credential", name }`
+and `flow_replay` with `auth: { kind: "credential", name }` read the profile in the service, audit
+`credential_used` with the name only, and inject headers without echoing values; `flow_replay` `auth: "none"`
+and `auth: "credential"` strip inherited sensitive headers before sending. Profile values are entered on stdin
+(`hiena credential add <name>`, JSON or `Name: value` lines) and never in `hiena` argv; the macOS `security` CLI
+used for Keychain access receives the secret in its own argv when adding an item, a brief same-user process-list
+exposure documented as a platform caveat. Non-macOS systems cannot add or read credential profiles.
 
 **Rule S4 — no secrets in errors or audit args.** Error messages, exception text, and audit `args_redacted`
 pass the same redactor. Auth profile values and proxy CA material never enter tool args or logs. A failure to
@@ -136,10 +142,14 @@ CLI; those events record actor `user`.
 ## Approval gates (phase 3)
 
 In the standalone Durable runtime, hooks can park a tool call (`beforeTool` returning `sleep` on a signal) for
-explicit user approval. Gates are for high-impact and opt-in actions, for example: enabling state-changing
-methods for a new scope, using a credential profile for the first time in a session, or attaching personal
-Chrome tabs. They complement, never replace, scope and redaction. Phase 1-2 (Pi extension) relies on scope
-configuration, rate limits, and CLI-only privileged actions.
+explicit user approval. Gates are configured by the user only: `hiena approval set --tool <name> ...` (or
+`--tool "*"` for every tool) stores `approval_tools` in engagement meta; `hiena approval show` lists it and
+`hiena approval clear` empties it. The default is empty (no gates) so scope, redaction, and rate limits remain
+the primary enforcement. The hook reads the list at call time (so updates apply without restarting), sleeps on
+the `hiena.approval` signal when the call's tool is listed, and resumes to allow or block based on
+`{ allow: boolean }`; the signal key includes the tool name and a digest of the arguments, and the memo expires
+after 24 hours (a timed-out request is blocked). The model cannot change the approval list. Phase 1-2 (Pi
+extension) relies on scope configuration, rate limits, and CLI-only privileged actions.
 
 ## Isolation and non-guarantees
 
@@ -180,10 +190,12 @@ Every audit event records: monotonic `seq`, timestamp, actor (`agent`, `user`, `
 `session_id` and `tool_call_id`, redacted args, decision/outcome, error code, engagement scope revision, and
 structured detail (flow ids, evidence ids, finding ids, profile name). Actions include at least: `tool_call`
 (every call with allow/deny/error), `scope_revision_created`, `engagement_created`, `network_request` for active
-requests, `scope_denied`, `credential_used`, `browser_tab_opened`/`closed`, `browser_navigation_blocked`,
-`browser_subresource_blocked`, `proxy_started`/`stopped`/`exited`/`handshake_failed`, `ca_trusted`/`untrusted`,
-`evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `capture_dropped`, `gc`,
-and `export`. Full table in [data-model.md](data-model.md#audit_events).
+requests, `scope_denied`, `credential_used`, `credential_added`, `credential_removed`, `browser_tab_opened`/
+`closed`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`/`stopped`/`exited`/
+`handshake_failed`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`, `finding_status_changed`,
+`finding_verified`, `capture_dropped`, `gc`, `export`, `inspector_started`/`stopped`, `chrome_pair_code_created`,
+`chrome_bridge_stopped`, and `approval_policy_changed`. Full table in
+[data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules
 
@@ -199,8 +211,10 @@ and `export`. Full table in [data-model.md](data-model.md#audit_events).
   IPv4/IPv6 literals and IPv4-mapped IPv6; loopback/private/link-local/metadata ranges; DNS rebinding pinning;
   redirects across hosts/schemes/ports including 307/308 preserving method/body; limits and Retry-After;
   parsing failures (invalid URL, bad port).
-- Service endpoints: unix socket only in `0700` dir with `0600`; personal-Chrome WebSocket and any future
-  inspector bind `127.0.0.1` only with pairing/token auth. Nothing listens on `0.0.0.0` by default.
+- Service endpoints: unix socket only in `0700` dir with `0600`; the personal-Chrome WebSocket bridge and the
+  inspector bind `127.0.0.1` only with pairing/token auth (bridge pairing code expires after 10 minutes and is
+  one-time; install tokens are stored hashed at mode `0600`; inspector token is 32 random bytes per run and
+  sets an HttpOnly SameSite=Strict cookie). Nothing listens on `0.0.0.0` by default.
 - File modes: directories `0700`, DB/profile/CA/key files `0600` (opening with `0o700`/`0o600` and checking
   existing modes on startup where practical).
 - Legal note in user docs: authorization to test is the user's responsibility; scope is a safety boundary, not

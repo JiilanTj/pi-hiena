@@ -3,8 +3,20 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type BrowserCapturedFlow, BrowserController, type BrowserWsMessage } from "../browser/controller.ts";
+import { ExtensionBridge } from "../browser/extension-bridge.ts";
+import {
+	deleteCredentialSecret,
+	type KeychainRunner,
+	keychainAccount,
+	parseCredentialSecret,
+	readCredentialSecret,
+	storeCredentialSecret,
+	validateCredentialHeaders,
+	validateCredentialProfileName,
+} from "../credentials/keychain.ts";
 import { type Engagement, getActiveEngagementId, openEngagement } from "../engagement.ts";
 import { HienaError, toHienaError } from "../errors.ts";
+import { type InspectorHandle, startInspectorServer } from "../inspector/inspector.ts";
 import { LIMITS } from "../limits.ts";
 import { type HienaPaths, resolveHienaPaths } from "../paths.ts";
 import { ensureCaFiles, findMitmdump, readCaInfo, type SecurityRunner, trustCa, untrustCa } from "../proxy/ca.ts";
@@ -32,6 +44,7 @@ export interface HienaServiceOptions {
 	proxyServer?: string;
 	mitmdumpPath?: string;
 	securityRunner?: SecurityRunner;
+	keychainRunner?: KeychainRunner;
 }
 
 /** Context for one tool call. */
@@ -70,6 +83,8 @@ export class HienaService {
 	private engagementCache: Engagement | null = null;
 	private browserController: BrowserController | null = null;
 	private proxyManager: ProxyManager | null = null;
+	private inspectorHandle: InspectorHandle | null = null;
+	private extensionBridge: ExtensionBridge | null = null;
 	private limiter: RateLimiter | null = null;
 	private limiterLimitsKey = "";
 
@@ -109,6 +124,12 @@ export class HienaService {
 	}
 
 	private async releaseResources(): Promise<void> {
+		const inspector = this.inspectorHandle;
+		this.inspectorHandle = null;
+		if (inspector !== null) await inspector.close().catch(() => undefined);
+		const bridge = this.extensionBridge;
+		this.extensionBridge = null;
+		if (bridge !== null) await bridge.close().catch(() => undefined);
 		const browser = this.browserController;
 		this.browserController = null;
 		if (browser !== null) await browser.close().catch(() => undefined);
@@ -136,11 +157,22 @@ export class HienaService {
 		const profileDir = join(this.paths.profilesDir, profileId);
 		const capturedEngagement = engagement;
 		const proxyServer = this.options.proxyServer ?? this.proxyManager?.proxyUrl ?? undefined;
-		const browser = await BrowserController.launch({
+		const browser = BrowserController.attach({
 			profileDir,
 			...(this.options.chromeExecutable === undefined ? {} : { executablePath: this.options.chromeExecutable }),
 			headless: this.options.headless ?? process.env.HIENA_CHROME_HEADLESS === "1",
 			...(proxyServer === undefined ? {} : { proxyServer }),
+			extension: {
+				sendCommand: async (shareId, method, params, timeoutMs) => {
+					const bridge = this.extensionBridge;
+					if (bridge === null)
+						throw new HienaError("browser_unavailable", "Chrome extension bridge is not running");
+					return await bridge.sendCommand(shareId, method, params, timeoutMs);
+				},
+				detachTab: (shareId) => {
+					this.extensionBridge?.detachTab(shareId);
+				},
+			},
 			checkNavigation: async (rawUrl, method) => {
 				if (this.engagementCache !== capturedEngagement) {
 					return { kind: "denied", reason: "not_in_scope", message: "Engagement changed", url: rawUrl };
@@ -337,6 +369,49 @@ export class HienaService {
 			payloadHash,
 			payloadTruncated: truncated,
 		});
+	}
+
+	/** Reads a credential profile's headers from the Keychain and audits `credential_used` (name only). */
+	async useCredential(name: string): Promise<Array<[string, string]>> {
+		const engagement = this.engagement();
+		const validatedName = validateCredentialProfileName(name);
+		if (!engagement.store.hasCredentialProfile(validatedName)) {
+			throw new HienaError("credential_not_found", `Credential profile not found: ${validatedName}`);
+		}
+		const secret = readCredentialSecret(keychainAccount(engagement.id, validatedName), this.options.keychainRunner);
+		if (secret === null) {
+			throw new HienaError("credential_not_found", `Credential profile secret not found: ${validatedName}`);
+		}
+		const headers = parseCredentialSecret(secret);
+		this.audit("agent", "credential_used", {
+			decision: "ok",
+			scopeRevision: engagement.currentScope().revision,
+			detail: { name: validatedName },
+		});
+		return headers;
+	}
+
+	/** Returns/creates the loopback bridge for the Chrome extension. */
+	private extensionBridgeFor(): ExtensionBridge {
+		if (this.extensionBridge !== null) return this.extensionBridge;
+		const bridge = new ExtensionBridge({
+			paths: this.paths,
+			onTabShared: async (info) => {
+				const browser = await this.getBrowser();
+				await browser.registerSharedTab({ shareId: info.shareId, url: info.url, title: info.title });
+			},
+			onTabUpdated: (info) => {
+				this.browserController?.updateSharedTab({ shareId: info.shareId, url: info.url, title: info.title });
+			},
+			onTabDetached: (shareId) => {
+				this.browserController?.detachSharedTab(shareId);
+			},
+			onCdpEvent: (shareId, method, params) => {
+				this.browserController?.handleExtensionEvent(shareId, method, params);
+			},
+		});
+		this.extensionBridge = bridge;
+		return bridge;
 	}
 
 	/** Returns the current browser controller without launching one. */
@@ -601,6 +676,175 @@ export class HienaService {
 			});
 			return { ...result };
 		}
+		if (action === "inspector_start") {
+			const engagement = await this.refreshEngagement();
+			if (this.inspectorHandle !== null) {
+				return controlJson({
+					port: this.inspectorHandle.port,
+					url: this.inspectorHandle.url,
+					token: this.inspectorHandle.token,
+					running: true,
+				});
+			}
+			const controlArgs = args === undefined ? {} : expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "port") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+			}
+			let port: number | undefined;
+			if (controlArgs.port !== undefined) {
+				if (
+					typeof controlArgs.port !== "number" ||
+					!Number.isInteger(controlArgs.port) ||
+					controlArgs.port < 0 ||
+					controlArgs.port > 65535
+				) {
+					throw new HienaError("invalid_arguments", "port must be an integer 0-65535");
+				}
+				port = controlArgs.port;
+			}
+			const handle = await startInspectorServer({
+				getEngagement: () => this.engagement(),
+				...(port === undefined ? {} : { port }),
+			});
+			this.inspectorHandle = handle;
+			this.audit("user", "inspector_started", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { port: handle.port },
+			});
+			return controlJson({ port: handle.port, url: handle.url, token: handle.token, running: true });
+		}
+		if (action === "inspector_stop") {
+			const engagement = await this.refreshEngagement();
+			const handle = this.inspectorHandle;
+			this.inspectorHandle = null;
+			if (handle !== null) await handle.close().catch(() => undefined);
+			this.audit("user", "inspector_stopped", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { stopped: handle !== null },
+			});
+			return { stopped: handle !== null };
+		}
+		if (action === "inspector_status") {
+			await this.refreshEngagement();
+			const handle = this.inspectorHandle;
+			return handle === null
+				? { running: false }
+				: { running: true, port: handle.port, url: handle.url.replace(/\?token=.*$/, "") };
+		}
+		if (action === "chrome_pair") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = args === undefined ? {} : expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "port") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+			}
+			let port: number | undefined;
+			if (controlArgs.port !== undefined) {
+				if (
+					typeof controlArgs.port !== "number" ||
+					!Number.isInteger(controlArgs.port) ||
+					controlArgs.port < 0 ||
+					controlArgs.port > 65535
+				) {
+					throw new HienaError("invalid_arguments", "port must be an integer 0-65535");
+				}
+				port = controlArgs.port;
+			}
+			const bridge = this.extensionBridgeFor();
+			const result = await bridge.pair(port);
+			this.audit("user", "chrome_pair_code_created", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { port: bridge.status().port },
+			});
+			return { ...result };
+		}
+		if (action === "chrome_status") {
+			await this.refreshEngagement();
+			const bridge = this.extensionBridge;
+			if (bridge === null) {
+				return { running: false, port: null, url: null, pairedClients: 0, pendingPairing: false, sharedTabs: [] };
+			}
+			return controlJson(bridge.status());
+		}
+		if (action === "chrome_stop") {
+			const engagement = await this.refreshEngagement();
+			const bridge = this.extensionBridge;
+			this.extensionBridge = null;
+			if (bridge !== null) await bridge.close().catch(() => undefined);
+			this.audit("user", "chrome_bridge_stopped", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { stopped: bridge !== null },
+			});
+			return { stopped: bridge !== null };
+		}
+		if (action === "approval_get") {
+			await this.refreshEngagement();
+			return { tools: this.engagement().store.getApprovalTools() };
+		}
+		if (action === "approval_set") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "tools") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+			}
+			if (!Array.isArray(controlArgs.tools))
+				throw new HienaError("invalid_arguments", "tools must be an array of tool names");
+			const tools: string[] = [];
+			for (const entry of controlArgs.tools) {
+				if (typeof entry !== "string" || (entry !== "*" && !/^[a-z][a-z0-9_]*$/.test(entry))) {
+					throw new HienaError("invalid_arguments", `Invalid tool name for approval: ${String(entry)}`);
+				}
+				if (!tools.includes(entry)) tools.push(entry);
+			}
+			engagement.store.setApprovalTools(tools);
+			this.audit("user", "approval_policy_changed", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { tools },
+			});
+			return { tools };
+		}
+		if (action === "credential_add") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			const name = validateCredentialProfileName(requireControlString(controlArgs, "name"));
+			const headers = validateCredentialHeaders(controlArgs.headers);
+			storeCredentialSecret(
+				keychainAccount(engagement.id, name),
+				JSON.stringify({ headers }),
+				this.options.keychainRunner,
+			);
+			engagement.store.addCredentialProfile(name);
+			this.audit("user", "credential_added", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { name, headerNames: headers.map(([headerName]) => headerName) },
+			});
+			return { name, headerNames: headers.map(([headerName]) => headerName) };
+		}
+		if (action === "credential_list") {
+			await this.refreshEngagement();
+			return { credentials: this.engagement().store.listCredentialProfiles() };
+		}
+		if (action === "credential_remove") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			const name = validateCredentialProfileName(requireControlString(controlArgs, "name"));
+			const secretRemoved = deleteCredentialSecret(
+				keychainAccount(engagement.id, name),
+				this.options.keychainRunner,
+			);
+			const profileRemoved = engagement.store.removeCredentialProfile(name);
+			this.audit("user", "credential_removed", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { name, removed: secretRemoved || profileRemoved },
+			});
+			return { removed: secretRemoved || profileRemoved };
+		}
 		throw new HienaError("not_supported", `Unknown control action: ${action}`);
 	}
 
@@ -619,6 +863,19 @@ export class HienaService {
 	async close(): Promise<void> {
 		await this.releaseResources();
 	}
+}
+
+function expectControlRecord(args: unknown): Record<string, unknown> {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) {
+		throw new HienaError("invalid_arguments", "Control arguments must be an object");
+	}
+	return args as Record<string, unknown>;
+}
+
+function requireControlString(args: Record<string, unknown>, key: string): string {
+	const value = args[key];
+	if (typeof value !== "string") throw new HienaError("invalid_arguments", `${key} must be a string`);
+	return value;
 }
 
 function controlProxyPort(args: unknown): number | undefined {

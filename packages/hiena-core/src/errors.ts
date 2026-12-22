@@ -13,6 +13,7 @@ export type HienaErrorCode =
 	| "flow_not_found"
 	| "evidence_not_found"
 	| "finding_not_found"
+	| "credential_not_found"
 	| "proxy_unavailable"
 	| "service_unavailable"
 	| "internal";

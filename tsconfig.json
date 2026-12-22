@@ -71,6 +71,7 @@
 			"@earendil-works/pi-coding-agent/*": ["./packages/coding-agent/src/*"],
 			"@pi-hiena/core": ["./packages/hiena-core/src/index.ts"],
 			"@pi-hiena/pi": ["./packages/hiena-pi/src/index.ts"],
+			"@pi-hiena/pi/tools": ["./packages/hiena-pi/src/tools.ts"],
 			"@pi-hiena/hiena": ["./apps/hiena/src/cli.ts"],
 			"typebox": ["./node_modules/typebox"],
 			"@earendil-works/pi-tui": ["./packages/tui/src/index.ts"],

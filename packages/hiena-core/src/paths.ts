@@ -9,6 +9,7 @@ export interface HienaPaths {
 	home: string;
 	configFile: string;
 	stateFile: string;
+	chromeClientsFile: string;
 	lockFile: string;
 	runDir: string;
 	socketFile: string;
@@ -23,6 +24,7 @@ export function resolveHienaPaths(home = process.env.HIENA_HOME ?? join(homedir(
 		home,
 		configFile: join(home, "config.json"),
 		stateFile: join(home, "state.json"),
+		chromeClientsFile: join(home, "chrome-clients.json"),
 		lockFile: join(home, "service.lock"),
 		runDir: join(home, "run"),
 		socketFile: join(home, "run", "hiena.sock"),

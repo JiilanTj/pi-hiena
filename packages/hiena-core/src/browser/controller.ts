@@ -33,6 +33,17 @@ export interface BrowserWsMessage {
 	truncated: boolean;
 }
 
+/** Transport to a paired Chrome extension's shared tabs. */
+export interface ExtensionTransport {
+	sendCommand(
+		shareId: string,
+		method: string,
+		params: Record<string, unknown>,
+		timeoutMs?: number,
+	): Promise<Record<string, unknown>>;
+	detachTab(shareId: string): void;
+}
+
 export interface BrowserControllerOptions {
 	profileDir: string;
 	executablePath?: string;
@@ -43,6 +54,7 @@ export interface BrowserControllerOptions {
 	subresourcePolicy?: () => "observe" | "block_outside";
 	onSubresourceBlocked?: (url: string, message: string) => void;
 	onFlowMessage?: (flowId: string, message: BrowserWsMessage) => Promise<void>;
+	extension?: ExtensionTransport;
 }
 
 export interface TabInfo {
@@ -127,6 +139,8 @@ interface TabState {
 	tabId: string;
 	targetId: string;
 	sessionId: string;
+	backend: "dedicated" | "extension";
+	shareId?: string;
 	url: string;
 	title: string;
 	snapshot: SnapshotState | null;
@@ -231,8 +245,10 @@ const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: numb
 export class BrowserController {
 	private readonly options: BrowserControllerOptions;
 	private cdp: CdpConnection | null = null;
+	private dedicatedStarting: Promise<void> | null = null;
 	private tabs = new Map<string, TabState>();
 	private tabsBySession = new Map<string, TabState>();
+	private extensionTabs = new Map<string, TabState>();
 	private activeTabId: string | null = null;
 	private captureChain: Promise<void> = Promise.resolve();
 	private recentFlows: RecentFlow[] = [];
@@ -245,14 +261,30 @@ export class BrowserController {
 		this.options = options;
 	}
 
+	/** Creates a controller without launching Chrome; dedicated Chrome starts on the first `openTab()`. */
+	static attach(options: BrowserControllerOptions): BrowserController {
+		return new BrowserController(options);
+	}
+
 	/** Launches Chrome with the dedicated profile and connects over the debugging pipe. */
 	static async launch(options: BrowserControllerOptions): Promise<BrowserController> {
 		const controller = new BrowserController(options);
-		await controller.start();
+		await controller.ensureDedicated();
 		return controller;
 	}
 
-	private async start(): Promise<void> {
+	private async ensureDedicated(): Promise<void> {
+		if (this.closed) throw new HienaError("browser_unavailable", this.exitReason || "Browser is closed");
+		if (this.cdp !== null && !this.cdp.isClosed) return;
+		if (this.dedicatedStarting !== null) return await this.dedicatedStarting;
+		const promise = this.startDedicated().finally(() => {
+			this.dedicatedStarting = null;
+		});
+		this.dedicatedStarting = promise;
+		await promise;
+	}
+
+	private async startDedicated(): Promise<void> {
 		mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
 		const executable = this.options.executablePath ?? findChromeExecutable();
 		const args = [
@@ -275,11 +307,98 @@ export class BrowserController {
 		try {
 			await cdp.send("Browser.getVersion", {}, undefined, 15000);
 		} catch (error) {
+			this.cdp = null;
 			await cdp.close();
 			throw error instanceof HienaError
 				? error
 				: new HienaError("browser_unavailable", "Chrome did not respond over CDP");
 		}
+	}
+
+	private send(
+		tab: TabState,
+		method: string,
+		params: Record<string, unknown> = {},
+		timeoutMs = 30000,
+	): Promise<Record<string, unknown>> {
+		if (tab.backend === "extension") {
+			if (this.closed) throw new HienaError("browser_unavailable", this.exitReason || "Browser is closed");
+			const transport = this.options.extension;
+			if (transport === undefined || tab.shareId === undefined) {
+				throw new HienaError("browser_unavailable", "Chrome extension bridge is not available");
+			}
+			return transport.sendCommand(tab.shareId, method, params, timeoutMs);
+		}
+		const cdp = this.requireCdp();
+		return cdp.send(method, params, tab.sessionId, timeoutMs);
+	}
+
+	/** Registers a tab explicitly shared by a paired Chrome extension. */
+	async registerSharedTab(info: { shareId: string; url: string; title: string }): Promise<void> {
+		if (this.closed) throw new HienaError("browser_unavailable", "Browser controller is closed");
+		if (this.extensionTabs.has(info.shareId)) return;
+		const sessionId = `ext:${info.shareId}`;
+		const tab: TabState = {
+			tabId: newId("tab"),
+			targetId: "",
+			sessionId,
+			backend: "extension",
+			shareId: info.shareId,
+			url: info.url,
+			title: info.title,
+			snapshot: null,
+			consoleEntries: [],
+			nextConsoleSeq: 1,
+			blockedEvents: [],
+			blockedSeq: 0,
+			blockedWaiters: new Set(),
+			pending: new Map(),
+			blockedNetworkIds: new Set(),
+			inFlight: new Set(),
+			lastNetworkActivity: Date.now(),
+			pageEventWaiters: new Set(),
+			userWaiters: new Set(),
+			wsPending: new Map(),
+			wsFlows: new Map(),
+			wsQueuedMessages: new Map(),
+		};
+		this.tabs.set(tab.tabId, tab);
+		this.tabsBySession.set(sessionId, tab);
+		this.extensionTabs.set(info.shareId, tab);
+		this.activeTabId = tab.tabId;
+		try {
+			await Promise.all([
+				this.send(tab, "Page.enable"),
+				this.send(tab, "Network.enable"),
+				this.send(tab, "Runtime.enable"),
+				this.send(tab, "Log.enable"),
+				this.send(tab, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }),
+			]);
+		} catch (error) {
+			this.removeTab(tab.tabId);
+			throw error;
+		}
+	}
+
+	/** Updates stored URL/title for a shared tab. */
+	updateSharedTab(info: { shareId: string; url: string; title: string }): void {
+		const tab = this.extensionTabs.get(info.shareId);
+		if (tab === undefined) return;
+		tab.url = info.url;
+		tab.title = info.title;
+	}
+
+	/** Removes a shared tab after the user/extension detaches it. */
+	detachSharedTab(shareId: string): void {
+		const tab = this.extensionTabs.get(shareId);
+		if (tab !== undefined) this.removeTab(tab.tabId);
+	}
+
+	/** Routes a CDP event emitted by a shared tab's extension debugger. */
+	handleExtensionEvent(shareId: string, method: string, params: Record<string, unknown>): void {
+		const tab = this.extensionTabs.get(shareId);
+		if (tab === undefined || this.closed) return;
+		this.onTabEvent(tab, { method, params, sessionId: tab.sessionId });
 	}
 
 	get isClosed(): boolean {
@@ -303,6 +422,7 @@ export class BrowserController {
 
 	/** Opens a new tab at about:blank (or the given URL after the caller scoped it). */
 	async openTab(): Promise<TabInfo> {
+		await this.ensureDedicated();
 		const cdp = this.requireCdp();
 		const created = await cdp.send("Target.createTarget", { url: "about:blank" });
 		const targetId = expectString(created, "targetId");
@@ -312,6 +432,7 @@ export class BrowserController {
 			tabId: newId("tab"),
 			targetId,
 			sessionId,
+			backend: "dedicated",
 			url: "about:blank",
 			title: "",
 			snapshot: null,
@@ -375,13 +496,12 @@ export class BrowserController {
 		signal?: AbortSignal,
 	): Promise<TabInfo> {
 		const tab = this.requireTab(tabId);
-		const cdp = this.requireCdp();
 		const beforeBlocked = tab.blockedSeq;
 		const eventWaiter =
 			wait === "none" ? null : this.addPageEventWaiter(tab, wait === "load" ? "load" : "domcontentloaded");
 		const blockedPromise = this.waitForBlockedAfter(tab, beforeBlocked, timeoutMs, signal);
 		try {
-			const response = await cdp.send("Page.navigate", { url: rawUrl }, tab.sessionId);
+			const response = await this.send(tab, "Page.navigate", { url: rawUrl });
 			const errorText = typeof response.errorText === "string" ? response.errorText : null;
 			if (errorText !== null && errorText !== "") {
 				const blocked = await this.waitForBlockedAfter(tab, beforeBlocked, 250, signal);
@@ -469,18 +589,21 @@ export class BrowserController {
 		if (!isRecord(rect) || !isFiniteNumber(rect.x) || !isFiniteNumber(rect.y) || rect.visible !== true) {
 			throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
 		}
-		const cdp = this.requireCdp();
-		await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y }, tab.sessionId);
-		await cdp.send(
-			"Input.dispatchMouseEvent",
-			{ type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 },
-			tab.sessionId,
-		);
-		await cdp.send(
-			"Input.dispatchMouseEvent",
-			{ type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 },
-			tab.sessionId,
-		);
+		await this.send(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+		await this.send(tab, "Input.dispatchMouseEvent", {
+			type: "mousePressed",
+			x: rect.x,
+			y: rect.y,
+			button: "left",
+			clickCount: 1,
+		});
+		await this.send(tab, "Input.dispatchMouseEvent", {
+			type: "mouseReleased",
+			x: rect.x,
+			y: rect.y,
+			button: "left",
+			clickCount: 1,
+		});
 		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
 		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
 		await delay(30, signal);
@@ -529,8 +652,7 @@ export class BrowserController {
 			})()`,
 		);
 		if (focused !== true) throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
-		const cdp = this.requireCdp();
-		await cdp.send("Input.insertText", { text }, tab.sessionId);
+		await this.send(tab, "Input.insertText", { text });
 		const info = await this.readPageInfo(tab);
 		return { tab: tab.tabId, url: info.url };
 	}
@@ -544,7 +666,6 @@ export class BrowserController {
 		const tab = this.requireTab(tabId);
 		const parsed = parseKeySpec(keySpec);
 		const beforeSeq = tab.blockedSeq;
-		const cdp = this.requireCdp();
 		const base = {
 			modifiers: parsed.modifiers,
 			key: parsed.key,
@@ -553,18 +674,14 @@ export class BrowserController {
 			nativeVirtualKeyCode: parsed.keyCode,
 			...(parsed.text === undefined ? {} : { text: parsed.text }),
 		};
-		await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base }, tab.sessionId);
-		await cdp.send(
-			"Input.dispatchKeyEvent",
-			{
-				type: "keyUp",
-				modifiers: parsed.modifiers,
-				key: parsed.key,
-				code: parsed.code,
-				windowsVirtualKeyCode: parsed.keyCode,
-			},
-			tab.sessionId,
-		);
+		await this.send(tab, "Input.dispatchKeyEvent", { type: "keyDown", ...base });
+		await this.send(tab, "Input.dispatchKeyEvent", {
+			type: "keyUp",
+			modifiers: parsed.modifiers,
+			key: parsed.key,
+			code: parsed.code,
+			windowsVirtualKeyCode: parsed.keyCode,
+		});
 		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
 		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
 		const info = await this.readPageInfo(tab);
@@ -675,17 +792,14 @@ export class BrowserController {
 		scope: "viewport" | "page",
 	): Promise<{ png: Buffer; width: number; height: number }> {
 		const tab = this.requireTab(tabId);
-		const cdp = this.requireCdp();
-		const result = await cdp.send(
+		const result = await this.send(
+			tab,
 			"Page.captureScreenshot",
 			{ format: "png", fromSurface: true, captureBeyondViewport: scope === "page" },
-			tab.sessionId,
 			60000,
 		);
 		const data = expectString(result, "data");
-		const metrics = await cdp
-			.send("Page.getLayoutMetrics", {}, tab.sessionId)
-			.catch(() => ({}) as Record<string, unknown>);
+		const metrics = await this.send(tab, "Page.getLayoutMetrics", {}).catch(() => ({}) as Record<string, unknown>);
 		const contentSize = isRecord(metrics.cssContentSize)
 			? metrics.cssContentSize
 			: isRecord(metrics.contentSize)
@@ -722,9 +836,18 @@ export class BrowserController {
 		return { entries, nextSeq: last?.seq ?? afterSeq, truncated };
 	}
 
-	/** Closes one tab. */
+	/** Closes one tab (for a shared extension tab this detaches the debugger instead of closing the user's tab). */
 	async closeTab(tabId: string): Promise<{ closed: true }> {
 		const tab = this.requireTab(tabId);
+		if (tab.backend === "extension") {
+			if (tab.shareId !== undefined) {
+				this.extensionTabs.delete(tab.shareId);
+				this.options.extension?.detachTab(tab.shareId);
+			}
+			this.removeTab(tabId);
+			return { closed: true };
+		}
+		await this.ensureDedicated();
 		const cdp = this.requireCdp();
 		await cdp.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => undefined);
 		this.removeTab(tabId);
@@ -760,11 +883,10 @@ export class BrowserController {
 				return { ok: false, error: String(error) };
 			}
 		})()`;
-		const cdp = this.requireCdp();
-		const evaluated = await cdp.send(
+		const evaluated = await this.send(
+			tab,
 			"Runtime.evaluate",
 			{ expression, awaitPromise: true, returnByValue: true },
-			tab.sessionId,
 			request.timeoutMs,
 		);
 		const value = evaluated.result;
@@ -855,6 +977,7 @@ export class BrowserController {
 		this.closeListeners.clear();
 		this.tabs.clear();
 		this.tabsBySession.clear();
+		this.extensionTabs.clear();
 	}
 
 	private requireCdp(): CdpConnection {
@@ -872,6 +995,7 @@ export class BrowserController {
 		if (tab === undefined) return;
 		this.tabs.delete(tabId);
 		this.tabsBySession.delete(tab.sessionId);
+		if (tab.shareId !== undefined) this.extensionTabs.delete(tab.shareId);
 		if (this.activeTabId === tabId) this.activeTabId = [...this.tabs.keys()].at(-1) ?? null;
 		for (const waiter of tab.userWaiters) waiter();
 		tab.userWaiters.clear();
@@ -884,12 +1008,11 @@ export class BrowserController {
 	}
 
 	private async evaluateValue(tab: TabState, expression: string): Promise<unknown> {
-		const cdp = this.requireCdp();
-		const result = await cdp.send(
-			"Runtime.evaluate",
-			{ expression, awaitPromise: true, returnByValue: true },
-			tab.sessionId,
-		);
+		const result = await this.send(tab, "Runtime.evaluate", {
+			expression,
+			awaitPromise: true,
+			returnByValue: true,
+		});
 		if (result.exceptionDetails !== undefined && result.exceptionDetails !== null) {
 			const details = result.exceptionDetails as Record<string, unknown>;
 			const exception = isRecord(details.exception) ? details.exception : null;
@@ -1479,10 +1602,9 @@ export class BrowserController {
 		const method = typeof request.method === "string" ? request.method.toUpperCase() : "GET";
 		const resourceType = typeof params.resourceType === "string" ? params.resourceType : "Other";
 		const isDocument = resourceType === "Document";
-		const cdp = this.cdp;
-		if (cdp === null || this.closed) return;
+		if (this.closed) return;
 		if (!isDocument && (this.options.subresourcePolicy?.() ?? "observe") !== "block_outside") {
-			await cdp.send("Fetch.continueRequest", { requestId }, tab.sessionId).catch(() => undefined);
+			await this.send(tab, "Fetch.continueRequest", { requestId }).catch(() => undefined);
 			return;
 		}
 		const networkId = typeof params.networkId === "string" ? params.networkId : requestId;
@@ -1501,7 +1623,7 @@ export class BrowserController {
 			denied = { reason: "not_in_scope", message: error instanceof Error ? error.message : String(error) };
 		}
 		if (allowed) {
-			await cdp.send("Fetch.continueRequest", { requestId }, tab.sessionId).catch(() => undefined);
+			await this.send(tab, "Fetch.continueRequest", { requestId }).catch(() => undefined);
 			return;
 		}
 		tab.blockedNetworkIds.add(requestId);
@@ -1511,9 +1633,7 @@ export class BrowserController {
 		const info = denied ?? { reason: "not_in_scope" as ScopeDenyReason, message: "Navigation blocked by scope" };
 		if (isDocument) this.recordBlocked(tab, url, info.reason, info.message);
 		else this.options.onSubresourceBlocked?.(url, info.message);
-		await cdp
-			.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, tab.sessionId)
-			.catch(() => undefined);
+		await this.send(tab, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
 	}
 }
 

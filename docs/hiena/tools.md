@@ -1,8 +1,8 @@
 # Hiena tools
 
-Status: proposed contracts. Inputs/outputs below are the intended model-facing schema; exact JSON Schema /
-TypeBox definitions land with the implementation. Tool availability is phased (see
-[roadmap.md](roadmap.md)); calling an unavailable tool returns `not_supported`.
+Status: implemented for phases 1-3. Inputs/outputs below describe the implemented model-facing contracts (schemas
+in `packages/hiena-pi/src/tools.ts`); exact JSON Schema / TypeBox definitions land with the implementation. Tool
+availability is phased (see [roadmap.md](roadmap.md)); calling an unavailable tool returns `not_supported`.
 
 All tools act on the single active engagement of the service. There is no `engagement` parameter anywhere, by
 design (see [security.md](security.md#model-capability-limits)).
@@ -17,7 +17,7 @@ design (see [security.md](security.md#model-capability-limits)).
 - **Errors** are returned as text starting with `Error [<code>]: <message>` plus `details: { code, ... }`. Codes
   used across tools: `engagement_missing`, `scope_denied`, `rate_limited`, `invalid_arguments`, `not_supported`,
   `browser_unavailable`, `tab_not_found`, `ref_stale`, `flow_not_found`, `evidence_not_found`,
-  `finding_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
+  `finding_not_found`, `credential_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
   `reason` (`not_in_scope`, `method_not_allowed`, `port_not_allowed`, `scheme_not_allowed`,
   `private_address`, `redirect_blocked`) and the normalized URL; blocked actions are audited, never secret.
 - **Engagement** is implicit. `scope_status` returns the active engagement and policy.
@@ -201,8 +201,10 @@ values replaced by `<redacted>`.
 Sends a new request through Hiena's guarded HTTP client. Scope is checked before every hop; redirects default to
 `manual` (the `3xx` response is recorded and returned). `auth: { kind: "browser", tab }` sends the request from
 that tab's page context so the browser attaches its live cookies (CORS limitations apply; only
-`redirects: "manual"` is supported there); `{ kind: "none" }` is the default. `{ kind: "credential", name }` is
-phase 3 (Keychain profiles) and returns `not_supported` before then.
+`redirects: "manual"` is supported there); `{ kind: "none" }` is the default. `{ kind: "credential", name }`
+reads a Keychain credential profile in the service and injects its headers at send time (caller-supplied headers
+with the same name override the profile's; profile headers never appear in output, errors, or audit); a missing
+profile returns `credential_not_found`. The model sees only the profile name.
 
 ```ts
 {
@@ -308,9 +310,14 @@ Resends a stored flow with overrides. Transport determines how the request is re
   requests support only `redirects: "manual"` in phase 1; `follow` returns `not_supported` because page fetches
   cannot be redirect-guarded hop by hop.
 
-Overrides: `method` and `url` replace values (URL scope-checked); `headers.set` replaces by case-insensitive
-name or appends; `headers.remove` deletes by name; `body` replaces it, or `{ kind: "none" }` removes it (omitted
-keeps the stored body). The resulting flow records `parent_flow_id`; timestamps/duration are new.
+`auth` (optional, default `{ kind: "inherit" }`) controls stored credentials for raw replay: `{ kind: "none" }`
+drops inherited sensitive headers (`cookie`, `authorization`, `proxy-authorization`, `x-api-key`, `x-auth-token`,
+`set-cookie`); `{ kind: "credential", name }` also drops inherited sensitive headers and injects headers from the
+named Keychain profile (audited as `credential_used` with the name only; a missing profile returns
+`credential_not_found`). Overrides: `method` and `url` replace values (URL scope-checked); `headers.set`
+replaces by case-insensitive name or appends; `headers.remove` deletes by name; `body` replaces it, or
+`{ kind: "none" }` removes it (omitted keeps the stored body). The resulting flow records `parent_flow_id`;
+timestamps/duration are new.
 
 ```ts
 {
@@ -323,6 +330,7 @@ keeps the stored body). The resulting flow records `parent_flow_id`; timestamps/
     headers?: { set?: Array<[string, string]>, remove?: string[] },
     body?: { kind: "text", text: string } | { kind: "base64", data: string } | { kind: "none" }
   },
+  auth?: { kind: "inherit" } | { kind: "none" } | { kind: "credential", name: string },
   redirects?: "manual" | "follow",
   timeoutMs?: number
 }

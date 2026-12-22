@@ -568,7 +568,7 @@ async function handleHttpSend(service: HienaService, rawArgs: unknown, context: 
 	);
 	const method = normalizeMethod(requireString(args, "method"));
 	const url = requireString(args, "url");
-	const headers = args.headers === undefined ? [] : headerPairs(args.headers, "headers");
+	let headers = args.headers === undefined ? [] : headerPairs(args.headers, "headers");
 	const body = parseBodyArg(args.body, "body");
 	const auth = parseAuthArg(args.auth);
 	const redirects =
@@ -580,7 +580,8 @@ async function handleHttpSend(service: HienaService, rawArgs: unknown, context: 
 		LIMITS.httpTimeoutMaxMs,
 	);
 	if (auth.kind === "credential") {
-		throw new HienaError("not_supported", "Credential profiles are a phase 3 feature");
+		const credentialHeaders = await service.useCredential(auth.name);
+		headers = mergeCredentialHeaders(credentialHeaders, headers);
 	}
 	if (auth.kind === "browser") {
 		if (redirects === "follow") {
@@ -737,16 +738,51 @@ async function readStoredRequestBody(service: HienaService, flow: FlowRecord): P
 	return bytes;
 }
 
+type ReplayAuth = { kind: "inherit" } | { kind: "none" } | { kind: "credential"; name: string };
+
+function parseReplayAuth(value: unknown): ReplayAuth {
+	if (value === undefined) return { kind: "inherit" };
+	const record = expectRecord(value, "auth");
+	const kind = requireEnum(record.kind, ["inherit", "none", "credential"] as const, "auth.kind");
+	if (kind === "credential") {
+		expectRecord(record, "auth", ["kind", "name"]);
+		return { kind: "credential", name: requireString(record, "name", "auth.name") };
+	}
+	expectRecord(record, "auth", ["kind"]);
+	return { kind };
+}
+
+function mergeCredentialHeaders(base: HeaderPair[], overrides: HeaderPair[]): HeaderPair[] {
+	const result: HeaderPair[] = base.map(([name, value]) => [name, value]);
+	for (const [name, value] of overrides) {
+		const lower = name.toLowerCase();
+		const index = result.findIndex(([existing]) => existing.toLowerCase() === lower);
+		if (index === -1) result.push([name, value]);
+		else result[index] = [name, value];
+	}
+	return result;
+}
+
 async function buildReplayRequest(
 	service: HienaService,
 	parent: FlowRecord,
 	overrides: ReplayOverrides | undefined,
 	transport: "raw" | "tab",
+	auth: ReplayAuth = { kind: "inherit" },
 ): Promise<{ method: string; url: string; headers: HeaderPair[]; body: Buffer | null }> {
 	let method = parent.request.method;
 	let url = parent.request.url;
 	let headers: HeaderPair[] = parent.request.headers.map(([name, value]) => [name, value]);
 	let body = await readStoredRequestBody(service, parent);
+	if (auth.kind === "none") {
+		headers = headers.filter(([name]) => !isSensitiveHeader(name));
+	} else if (auth.kind === "credential") {
+		const credentialHeaders = await service.useCredential(auth.name);
+		headers = mergeCredentialHeaders(
+			credentialHeaders,
+			headers.filter(([name]) => !isSensitiveHeader(name)),
+		);
+	}
 	if (overrides?.method !== undefined) method = overrides.method;
 	if (overrides?.url !== undefined) {
 		url = normalizeHttpUrl(overrides.url).url;
@@ -781,7 +817,7 @@ async function handleFlowReplay(
 ): Promise<ToolResult> {
 	const args = expectArgs(
 		rawArgs,
-		["flowId", "transport", "tab", "overrides", "redirects", "timeoutMs"],
+		["flowId", "transport", "tab", "overrides", "auth", "redirects", "timeoutMs"],
 		"flow_replay",
 	);
 	const flowId = requireString(args, "flowId");
@@ -792,6 +828,7 @@ async function handleFlowReplay(
 		throw new HienaError("invalid_arguments", "transport: tab requires a tab");
 	}
 	const overrides = parseReplayOverrides(args.overrides);
+	const auth = parseReplayAuth(args.auth);
 	const redirects =
 		args.redirects === undefined ? "manual" : requireEnum(args.redirects, ["manual", "follow"] as const, "redirects");
 	const timeoutMs = clampLimit(
@@ -806,7 +843,7 @@ async function handleFlowReplay(
 	const engagement = service.engagement();
 	const parent = engagement.store.getFlow(flowId);
 	if (parent === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
-	const request = await buildReplayRequest(service, parent, overrides, transport);
+	const request = await buildReplayRequest(service, parent, overrides, transport, auth);
 	if (transport === "tab") {
 		const flow = await sendInTabAndRecord(
 			service,

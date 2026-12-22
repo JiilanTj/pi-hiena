@@ -400,7 +400,7 @@ describe("guarded http_send and flow tools", () => {
 		expect(test.engagement.store.listAudit().some((event) => event.action === "rate_limited")).toBe(true);
 	});
 
-	it("rejects unsupported auth and malformed arguments", async () => {
+	it("rejects missing credentials and malformed arguments", async () => {
 		const { service } = await setup([]);
 		const credential = await expectToolError(
 			tool(service, "http_send", {
@@ -409,7 +409,7 @@ describe("guarded http_send and flow tools", () => {
 				auth: { kind: "credential", name: "default" },
 			}),
 		);
-		expect(credential.code).toBe("not_supported");
+		expect(credential.code).toBe("credential_not_found");
 		const unknownField = await expectToolError(
 			tool(service, "http_send", { method: "GET", url: "https://app.example.test/", bogus: true }),
 		);

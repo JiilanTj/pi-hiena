@@ -2,11 +2,14 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
 	clonePolicy,
 	controlService,
 	createEngagement,
 	type Engagement,
+	engagementPaths,
 	type FindingSeverity,
 	type FindingStatus,
 	type FlowSearchFilter,
@@ -16,6 +19,7 @@ import {
 	HienaService,
 	listEngagements,
 	openActiveEngagement,
+	parseCredentialInput,
 	presentEvidence,
 	presentFinding,
 	presentFlowDetails,
@@ -27,6 +31,8 @@ import {
 	validateScopePolicy,
 	writePrivateFileAtomic,
 } from "@pi-hiena/core";
+import { createCliModels } from "./models.ts";
+import { openHienaRuntime, type PendingApproval, settledAnswerText, waitForSettled } from "./runtime.ts";
 
 const USAGE = `Usage: hiena <command> [options]
 
@@ -48,6 +54,22 @@ Commands:
   proxy status                      Show proxy availability, capture/drop counts, and CA status
   proxy trust-ca                    Show the CA fingerprint and trust it in the macOS user trust store
   proxy untrust-ca                  Remove the CA from the macOS user trust store
+  credential add <name>             Read credential headers from stdin (JSON {headers} or 'Name: value' lines) and store them in the macOS Keychain
+  credential list                   List credential profile names
+  credential remove <name>          Delete a credential profile from the Keychain and the engagement
+  inspector [start] [--port <n>]    Start the read-only local web inspector and print its URL with a per-run token
+  inspector stop                    Stop the local web inspector
+  inspector status                  Show whether the inspector is running
+  chrome pair [--port <n>]          Start the Chrome extension bridge and print a one-time pairing code
+  chrome status                     Show bridge status and shared tabs
+  chrome stop                       Stop the Chrome extension bridge
+  approval show                     Show tools that require user approval in the standalone runtime
+  approval set --tool <name>...     Set the approval-gated tool list ("*" gates every tool)
+  approval clear                    Clear the approval-gated tool list
+  run [--model provider/model] [--yes] <prompt...>
+                                    Run one durable standalone session turn and print the answer
+  chat [--model provider/model] [--yes]
+                                    Interactive durable standalone session
   gc                                Remove unreferenced artifacts
   flow list [filters]               List captured flows
   flow show <flowId>                Show one flow (redacted)
@@ -66,6 +88,7 @@ export interface CliIo {
 	stdout(text: string): void;
 	stderr(text: string): void;
 	readStdin?(): Promise<string>;
+	ask?(question: string): Promise<string | undefined>;
 }
 
 function defaultIo(): CliIo {
@@ -76,6 +99,16 @@ function defaultIo(): CliIo {
 			const chunks: Buffer[] = [];
 			for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
 			return Buffer.concat(chunks).toString("utf8");
+		},
+		ask: async (question) => {
+			const rl = createInterface({ input: process.stdin, output: process.stdout });
+			try {
+				return await rl.question(question);
+			} catch {
+				return undefined;
+			} finally {
+				rl.close();
+			}
 		},
 	};
 }
@@ -113,6 +146,18 @@ async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<n
 			return await cmdBrowser(rest, io, paths);
 		case "proxy":
 			return await cmdProxy(rest, io, paths);
+		case "credential":
+			return await cmdCredential(rest, io, paths);
+		case "inspector":
+			return await cmdInspector(rest, io, paths);
+		case "chrome":
+			return await cmdChrome(rest, io, paths);
+		case "approval":
+			return await cmdApproval(rest, io, paths);
+		case "run":
+			return await cmdRun(rest, io, paths, false);
+		case "chat":
+			return await cmdChat(rest, io, paths);
 		case "gc":
 			return await cmdGc(io, paths);
 		case "flow":
@@ -171,14 +216,25 @@ interface ParsedFlags {
 	positionals: string[];
 }
 
-function parseFlags(args: string[], knownSingle: readonly string[] = []): ParsedFlags {
+function parseFlags(
+	args: string[],
+	knownSingle: readonly string[] = [],
+	booleanFlags: readonly string[] = [],
+): ParsedFlags {
 	const flags: Record<string, string[]> = {};
 	const positionals: string[] = [];
 	const single = new Set(knownSingle);
+	const booleans = new Set(booleanFlags);
 	for (let index = 0; index < args.length; index++) {
 		const token = args[index] as string;
 		if (!token.startsWith("--")) {
 			positionals.push(token);
+			continue;
+		}
+		if (booleans.has(token.slice(2))) {
+			const list = flags[token.slice(2)] ?? [];
+			list.push("true");
+			flags[token.slice(2)] = list;
 			continue;
 		}
 		const eq = token.indexOf("=");
@@ -415,6 +471,242 @@ async function cmdProxy(args: string[], io: CliIo, paths: HienaPaths): Promise<n
 		return 0;
 	}
 	throw new HienaError("invalid_arguments", "Usage: hiena proxy <start|stop|status|trust-ca|untrust-ca>");
+}
+
+async function cmdCredential(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "list") {
+		if (rest.length > 0) throw new HienaError("invalid_arguments", "Usage: hiena credential list");
+		writeJson(io, await controlService("credential_list", { paths }));
+		return 0;
+	}
+	if (sub === "add") {
+		if (rest.length !== 1) {
+			throw new HienaError(
+				"invalid_arguments",
+				"Usage: hiena credential add <name>  (secret headers are read from stdin)",
+			);
+		}
+		const name = rest[0] as string;
+		if (io.readStdin === undefined) throw new HienaError("invalid_arguments", "stdin is not available");
+		io.stderr(`Enter credential headers for "${name}" (JSON or 'Name: value' lines), then end input (EOF):\n`);
+		const input = await io.readStdin();
+		const headers = parseCredentialInput(input);
+		writeJson(io, await controlService("credential_add", { paths, args: { name, headers } }));
+		return 0;
+	}
+	if (sub === "remove") {
+		if (rest.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena credential remove <name>");
+		writeJson(io, await controlService("credential_remove", { paths, args: { name: rest[0] } }));
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena credential <add|list|remove>");
+}
+
+async function cmdInspector(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "stop") {
+		writeJson(io, await controlService("inspector_stop", { paths, timeoutMs: 30_000 }));
+		return 0;
+	}
+	if (sub === "status") {
+		writeJson(io, await controlService("inspector_status", { paths }));
+		return 0;
+	}
+	if (sub === "start" || sub === undefined) {
+		const parsed = parseFlags(sub === undefined ? args : rest);
+		for (const key of Object.keys(parsed.flags)) {
+			if (key !== "port") throw new HienaError("invalid_arguments", `Unknown option for inspector: --${key}`);
+		}
+		const portRaw = singleFlag(parsed, "port");
+		let port: number | undefined;
+		if (portRaw !== undefined) {
+			port = Number(portRaw);
+			if (!Number.isInteger(port) || port < 0 || port > 65535) {
+				throw new HienaError("invalid_arguments", `Invalid port: ${portRaw}`);
+			}
+		}
+		const result = (await controlService("inspector_start", {
+			paths,
+			args: port === undefined ? {} : { port },
+			timeoutMs: 30_000,
+		})) as { port: number; url: string; token: string };
+		io.stdout(`Hiena inspector (read-only, loopback only): ${result.url}\n`);
+		io.stdout(`Port: ${result.port}\n`);
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena inspector [start] [--port <n>] | stop | status");
+}
+
+async function cmdChrome(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "status") {
+		writeJson(io, await controlService("chrome_status", { paths }));
+		return 0;
+	}
+	if (sub === "stop") {
+		writeJson(io, await controlService("chrome_stop", { paths, timeoutMs: 30_000 }));
+		return 0;
+	}
+	if (sub === "pair") {
+		const parsed = parseFlags(rest);
+		for (const key of Object.keys(parsed.flags)) {
+			if (key !== "port") throw new HienaError("invalid_arguments", `Unknown option for chrome pair: --${key}`);
+		}
+		const portRaw = singleFlag(parsed, "port");
+		let port: number | undefined;
+		if (portRaw !== undefined) {
+			port = Number(portRaw);
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				throw new HienaError("invalid_arguments", `Invalid port: ${portRaw}`);
+			}
+		}
+		const result = (await controlService("chrome_pair", {
+			paths,
+			args: port === undefined ? {} : { port },
+			timeoutMs: 30_000,
+		})) as { url: string; code: string; expiresAt: number };
+		io.stdout(`Chrome extension bridge: ${result.url}\n`);
+		io.stdout(`Pairing code (one-time, expires ${new Date(result.expiresAt).toISOString()}): ${result.code}\n`);
+		io.stdout(
+			"Load extensions/hiena-chrome in Chrome, open the extension popup, enter this URL and code, then share a tab.\n",
+		);
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena chrome <pair [--port <n>]|status|stop>");
+}
+
+async function cmdApproval(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "show") {
+		writeJson(io, await controlService("approval_get", { paths }));
+		return 0;
+	}
+	if (sub === "clear") {
+		writeJson(io, await controlService("approval_set", { paths, args: { tools: [] } }));
+		return 0;
+	}
+	if (sub === "set") {
+		const parsed = parseFlags(rest);
+		for (const key of Object.keys(parsed.flags)) {
+			if (key !== "tool") throw new HienaError("invalid_arguments", `Unknown option for approval set: --${key}`);
+		}
+		const tools = parsed.flags.tool ?? [];
+		if (tools.length === 0)
+			throw new HienaError("invalid_arguments", "Usage: hiena approval set --tool <name> [--tool ...]");
+		writeJson(io, await controlService("approval_set", { paths, args: { tools } }));
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena approval <show|set|clear>");
+}
+
+function parseModelFlag(value: string | undefined): { provider: string; modelId: string } {
+	const raw = value ?? process.env.HIENA_MODEL;
+	if (raw === undefined || raw.trim() === "") {
+		throw new HienaError("invalid_arguments", "Specify --model provider/modelId (or set HIENA_MODEL)");
+	}
+	const slash = raw.indexOf("/");
+	if (slash <= 0 || slash === raw.length - 1) {
+		throw new HienaError("invalid_arguments", `Invalid model spec (expected provider/modelId): ${raw}`);
+	}
+	return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
+}
+
+function approvalPrompter(io: CliIo, yes: boolean): (request: PendingApproval) => Promise<boolean> {
+	return async (request) => {
+		if (yes) return true;
+		const argsText =
+			request.arguments === undefined ? "(arguments unavailable after restart)" : JSON.stringify(request.arguments);
+		const question = `Approve Hiena tool "${request.tool}" with arguments ${argsText.slice(0, 600)}? [y/N] `;
+		const answer = io.ask === undefined ? undefined : await io.ask(question);
+		return answer !== undefined && /^y(es)?$/i.test(answer.trim());
+	};
+}
+
+async function openStandalone(
+	paths: HienaPaths,
+	modelSpec: string | undefined,
+): Promise<{ runtime: Awaited<ReturnType<typeof openHienaRuntime>>; engagementName: string }> {
+	const engagementId = getActiveEngagementId(paths);
+	const engagementFile = engagementPaths(paths, engagementId).dbFile;
+	const model = parseModelFlag(modelSpec);
+	const models = createCliModels();
+	if (models.getModel(model.provider, model.modelId) === undefined) {
+		throw new HienaError("invalid_arguments", `Model not found in catalog: ${model.provider}/${model.modelId}`);
+	}
+	const runtime = await openHienaRuntime({
+		paths,
+		engagementDbFile: engagementFile,
+		models,
+		model,
+		approvalTools: async () => {
+			const result = (await controlService("approval_get", { paths })) as { tools?: unknown };
+			return Array.isArray(result.tools)
+				? result.tools.filter((item): item is string => typeof item === "string")
+				: [];
+		},
+	});
+	return { runtime, engagementName: engagementId };
+}
+
+async function submitAndPrint(
+	runtime: Awaited<ReturnType<typeof openHienaRuntime>>,
+	prompt: string,
+	io: CliIo,
+	yes: boolean,
+): Promise<boolean> {
+	const submission = await runtime.conversation.submit({ type: "input", content: prompt }, BACKGROUND_CONTEXT);
+	const settled = await waitForSettled(runtime, submission, { ask: approvalPrompter(io, yes) });
+	if (settled.status !== "done" || settled.type !== "input") {
+		const reason =
+			settled.status === "unanswered"
+				? `${settled.reason}${settled.detail === undefined ? "" : `: ${JSON.stringify(settled.detail)}`}`
+				: settled.status;
+		io.stderr(`Unanswered: ${reason}\n`);
+		return false;
+	}
+	const text = await settledAnswerText(runtime, settled);
+	io.stdout(`${text}\n`);
+	return true;
+}
+
+async function cmdRun(args: string[], io: CliIo, paths: HienaPaths, chat: boolean): Promise<number> {
+	const parsed = parseFlags(args, ["model"], ["yes"]);
+	for (const key of Object.keys(parsed.flags)) {
+		if (key !== "model" && key !== "yes")
+			throw new HienaError("invalid_arguments", `Unknown option for run: --${key}`);
+	}
+	if (chat && parsed.positionals.length > 0) {
+		throw new HienaError("invalid_arguments", "chat takes no prompt arguments; type prompts interactively");
+	}
+	if (!chat && parsed.positionals.length === 0) {
+		throw new HienaError("invalid_arguments", "Usage: hiena run [--model provider/modelId] [--yes] <prompt...>");
+	}
+	const yes = parsed.flags.yes !== undefined;
+	const { runtime } = await openStandalone(paths, singleFlag(parsed, "model"));
+	try {
+		if (!chat) {
+			const ok = await submitAndPrint(runtime, parsed.positionals.join(" "), io, yes);
+			return ok ? 0 : 1;
+		}
+		if (io.ask === undefined) throw new HienaError("invalid_arguments", "Interactive input is not available");
+		for (;;) {
+			const line = await io.ask("hiena> ");
+			if (line === undefined) break;
+			const prompt = line.trim();
+			if (prompt === "") continue;
+			if (prompt === "/exit" || prompt === "/quit") break;
+			const ok = await submitAndPrint(runtime, prompt, io, yes);
+			if (!ok) return 1;
+		}
+		return 0;
+	} finally {
+		await runtime.close();
+	}
+}
+
+async function cmdChat(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	return await cmdRun(args, io, paths, true);
 }
 
 async function cmdGc(io: CliIo, paths: HienaPaths): Promise<number> {

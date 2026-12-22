@@ -10,6 +10,11 @@
 			"source": "./src/index.ts",
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./tools": {
+			"source": "./src/tools.ts",
+			"types": "./dist/tools.d.ts",
+			"import": "./dist/tools.js"
 		}
 	},
 	"pi": {

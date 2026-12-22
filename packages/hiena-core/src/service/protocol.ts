@@ -53,6 +53,17 @@ export const CONTROL_ACTIONS = [
 	"proxy_ensure_ca",
 	"proxy_trust_ca",
 	"proxy_untrust_ca",
+	"credential_add",
+	"credential_list",
+	"credential_remove",
+	"inspector_start",
+	"inspector_stop",
+	"inspector_status",
+	"chrome_pair",
+	"chrome_status",
+	"chrome_stop",
+	"approval_get",
+	"approval_set",
 	"gc",
 ] as const;
 export type ControlAction = (typeof CONTROL_ACTIONS)[number];

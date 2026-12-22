@@ -205,16 +205,21 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
 Chrome 136+ refuses remote debugging on the default user-data directory, and reading a personal profile's cookie
 files is brittle and unsafe. Personal mode is therefore an MV3 extension in `extensions/hiena-chrome`:
 
-- The user loads the extension in their normal Chrome profile. `hiena chrome pair` prints a one-time pairing
-  code; the extension connects outbound to a loopback-only WebSocket on the service with the code, and receives
-  a per-install token stored in extension storage.
-- `chrome.debugger` attaches to one tab at a time only after an explicit user action in the extension popup
-  ("Share this tab"). Chrome shows its debugging infobar; the user can detach or close the tab at any time.
-  Unshared tabs' URLs, titles, and content are never sent to the service.
-- The service sends CDP commands through the extension bridge; capture uses the same network pipeline. No access
-  to the profile directory, cookie database, or other tabs.
-- Tool calls that act on a shared tab use the same tab handles; if the user detaches, calls fail with
-  `tab_not_found`.
+- The user loads the extension in their normal Chrome profile. `hiena chrome pair [--port <n>]` starts a
+  dependency-free RFC6455 WebSocket bridge on `127.0.0.1` (default port 7633) and prints a one-time pairing code
+  valid for 10 minutes; the extension connects outbound with the code and receives a per-install token, stored
+  hashed in `$HIENA_HOME/chrome-clients.json` (0600) and kept in `chrome.storage.local` by the extension.
+- The extension has `debugger`, `storage`, and `tabs` permissions, but only sends URL/title for tabs the user
+  explicitly shares from the popup. `chrome.debugger` attaches to one tab at a time with explicit user action;
+  Chrome shows its debugging infobar; detaching, stopping sharing, or closing the tab ends the share.
+- The service sends CDP commands over the bridge and uses the same network capture pipeline; shared tabs get the
+  same `tab_*` handles as dedicated tabs. Attaching the extension backend does not launch the dedicated Chrome
+  (Chrome starts lazily on the first dedicated `browser_open`). If the user detaches, calls on that handle fail
+  with `tab_not_found` and the service removes the shared tab.
+- Bridge state is runtime-only: pairing codes, connections, and shared tabs live in memory; paired client token
+  hashes persist. `hiena chrome status` reports running state, port, paired clients, pending pairing, and shared
+  tabs; `hiena chrome stop` closes the bridge and detaches shared tabs.
+- No access to the profile directory, cookie database, or other tabs.
 
 ### CAPTCHA, MFA, and manual steps
 
@@ -346,10 +351,18 @@ CLI, audited with actor `user`.
 - **Phase 1-2**: Pi with `@pi-hiena/pi` as a package/extension; sessions, compaction, model selection, and
   tool rendering are Pi's. Instructions in the extension explain the scope rules and evidence workflow but are
   not enforcement. Scripts and reusable investigation recipes can live as Pi skills or code mode scripts.
-- **Phase 3+**: `apps/hiena` standalone runtime on `@earendil-works/pi-durable`: durable conversations, resume
-  after crash, `beforeTool` gates with signals for user approval of configured high-impact actions, and
-  subagent tool allowlists. Reference patterns are in `packages/durable/README.md` and `apps/p4/docs/harness.md`;
-  Hiena does not depend on Chord/p4 unless the local web inspector adopts Chord's web client.
+- **Phase 3+** (implemented 2026-12-22): `apps/hiena` standalone runtime on `@earendil-works/pi-durable`. Each
+  engagement maps to one Durable `Harness` stored in its `hiena.sqlite` under table prefix `durable`, with one
+  root conversation; `hiena run` executes one prompt, `hiena chat` loops on stdin (`/exit` quits), and
+  `hiena --help` lists the commands. Tool schemas are shared with the Pi extension (`@pi-hiena/pi/tools`), and
+  each call goes through the Hiena service over its socket (`hiena-tools` extension). Approval gates are
+  configured by the user only (`hiena approval show|set|clear`, persisted in engagement meta `approval_tools`,
+  default empty, `"*"` gates all tools); a `beforeTool` hook parks gated calls by sleeping on the
+  `hiena.approval` signal (`{ allow: boolean }`) keyed by tool name and a SHA-256 digest of arguments with a 24 h
+  memo deadline. The CLI prompts for each pending approval (or auto-allows with `--yes`), including gates
+  rediscovered from the Durable task graph after a restart. Subagent tool allowlists remain phase 5.
+  Reference patterns are in `packages/durable/README.md` and `apps/p4/docs/harness.md`; Hiena does not depend on
+  Chord/p4 unless the local web inspector adopts Chord's web client.
 - **Phase 5**: role separation through Durable subagent allowlists: recon (read-only extraction tools), web
   (browser + flows), validator (`finding_verify` only, cannot create evidence), lead (orchestration). No
   subagents in the MVP.
@@ -357,9 +370,16 @@ CLI, audited with actor `user`.
 ## 11. Web inspector and desktop shell
 
 Phase 3 adds a local read-only inspector (flows, evidence, findings) served on loopback with a per-run token,
-like p2/p4's sign-in pattern, to browse what the agent captured and produced. Mutations stay in CLI or agent
-tools for now; scope edits remain CLI-only. No Tauri shell until the CLI + web workflow is proven; if added
-later it is only a window around the same local service.
+like p2/p4's sign-in pattern, to browse what the agent captured and produced. Implementation: a dependency-free
+Node HTTP server in `packages/hiena-core/src/inspector/inspector.ts` bound to `127.0.0.1` only (default port
+8787, port 0 allowed), started/stopped with `hiena inspector [start] [--port <n>] | stop | status` (control
+actions `inspector_start`/`inspector_stop`/`inspector_status`; stopped automatically on engagement switch or
+service close). The token is 32 random bytes generated per run; the printed URL includes `?token=`, which sets an
+HttpOnly, SameSite=Strict cookie, and `/api/*` also accepts `Authorization: Bearer` or the cookie. Every response
+uses the redacting presenter (flows, findings, evidence; bodies capped/truncated). A vanilla HTML app renders the
+data with `textContent` (no innerHTML). Only `GET`/`HEAD` are accepted; mutations stay in CLI or agent tools, and
+scope edits remain CLI-only. `/health` is unauthenticated; everything else requires the token. No Tauri shell
+until the CLI + web workflow is proven; if added later it is only a window around the same local service.
 
 ## 12. Lifecycle, failure, and performance
 
@@ -384,9 +404,11 @@ These are explicitly undecided; resolve in the named phase and log the decision 
 1. `browser_eval` (page-context JS execution): ever, and with what restrictions? (phase 3+)
 2. Strict out-of-scope egress blocking at the proxy itself (beyond Hiena's active tools and browser subresource
    policy). (later phase)
-3. Web inspector stack: plain server + React vs Chord web client. (phase 3)
+3. Web inspector stack: plain server + React vs Chord web client. **Resolved (D17):** dependency-free Node server
+   and vanilla HTML/JS page; no React or Chord dependency.
 4. Standalone session runtime details on Durable: how sessions map to engagements and how approval gates are
-   surfaced in CLI/TUI. (phase 3)
+   surfaced in CLI/TUI. **Resolved (D15):** one root conversation per engagement in the engagement DB; approval
+   list is user-managed engagement meta, gates park on a Durable signal, and the CLI prompts on pending gates.
 5. Exact path-canonicalization edge cases for scope matching (encoded slashes, dot segments, trailing dots in
    hostnames) are pinned by implementation tests before phase 1 ships.
 6. Report formats for export (Markdown/JSON/HTML) and whether reports embed raw request/response or redacted

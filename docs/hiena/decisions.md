@@ -238,3 +238,96 @@ non-document requests and audits `browser_subresource_blocked`; `hiena gc` remov
 **Consequences:** no bundled Python; proxies are per-session unless started again; one CA per HIENA_HOME (all
 engagements share the mitmproxy CA); toggling the proxy does not relaunch an open browser; proxy-integration
 tests skip when `mitmdump` is unavailable; strict out-of-scope blocking at the proxy itself remains deferred.
+
+## D15 — Phase 3 standalone runtime: Durable root conversation per engagement, user-managed approval gates
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Phase 3 needs durable conversations tied to engagements that survive agent/service restart, plus
+user approval gates for configured high-impact tools on top of `@earendil-works/pi-durable`.
+
+**Decision:** `apps/hiena/src/runtime.ts` opens one Durable `Harness` over the engagement's `hiena.sqlite` using
+`openNodeSqliteStorage(file, { prefix: "durable" })` and one root conversation per engagement; model catalog
+comes from `@earendil-works/pi-ai` built-in providers (`--model provider/modelId` or `HIENA_MODEL`). Hiena's 27
+tool schemas are shared from `@pi-hiena/pi/tools` and registered as a Durable extension whose executes forward to
+the service socket via `callServiceTool` (no policy state in the runtime). Approval gates are configured by the
+user with `hiena approval set --tool <name> ...` (or `"*"`), stored as engagement meta `approval_tools` (empty by
+default); the model cannot change this list. A `beforeTool` hook on `ToolTask` checks the list at call time and
+parks gated calls by sleeping on the `hiena.approval` signal (`{ allow: boolean }`) keyed by
+`approve:<tool>:<sha256(arguments)[0..16]>` with a 24 h memo deadline (timeout blocks). `hiena run`/`hiena chat`
+use `waitForSettled`, which discovers pending approval signals from `watchTaskGraph` (so gates park/restart
+correctly), prompts on stdin, and delivers `harness.signal` allow/deny; `--yes` auto-allows.
+
+**Consequences:** no TUI yet beyond the CLI prompt loop; gated arguments are not recoverable from the task graph
+after restart (the CLI asks by tool name only); approval policy is per engagement and persisted; Pi extension
+mode has no approval gates (D11).
+
+## D16 — Credential profiles in macOS Keychain via the `security` CLI
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Secrets must not enter model context, logs, audit, or agent argv; profiles must be per engagement and
+survive restarts.
+
+**Decision:** `hiena credential add <name>` reads header input from stdin (JSON `{"headers": ...}` / pairs / lines
+of `Name: value`), validates names and CR/LF, and calls service control action `credential_add`; the service
+stores the secret JSON in the macOS Keychain through `/usr/bin/security` (generic password, service `hiena`,
+account `<engagementId>/<name>`) and records only the name in SQLite `credential_profiles` (schema version 2).
+`credential_list`/`credential_remove` operate on the active engagement; all three control actions are CLI/user-only
+and audited (`credential_added`, `credential_removed`) with header names only, never values. `http_send`
+`auth: { kind: "credential", name }` reads headers in the service and merges them before caller headers (caller
+headers win on name collision); missing profiles return new error `credential_not_found`. `flow_replay` adds
+`auth: { kind: "inherit" | "none" | "credential", name? }`: `none` and `credential` strip inherited sensitive
+headers, `credential` injects the profile's headers; `credential_used` is audited with the profile name only.
+Keychain runner is injectable for tests. Platform caveat: the `security` subprocess briefly receives the secret in
+its own argv (same-user process list), and non-macOS systems fail Keychain operations.
+
+**Consequences:** the model can reference a profile name but never read values; `security` remains the storage
+backend (no native keychain bindings); tests use a fake runner; removing a profile removes both Keychain item and
+SQLite row.
+
+## D17 — Web inspector: dependency-free loopback Node server with per-run token and redacted API
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Users need a local read-only view of captured flows, evidence, and findings without adding a web
+framework or exposing mutations.
+
+**Decision:** `packages/hiena-core/src/inspector/inspector.ts` serves `127.0.0.1` only (default port 8787, port 0
+allowed) from the service process, started/stopped via CLI control actions `inspector_start`/`inspector_stop`/
+`inspector_status` (`hiena inspector [start] [--port n] | stop | status`). Each run generates a 32-byte
+base64url token printed in the URL (`/?token=...`); a valid query token sets an HttpOnly, SameSite=Strict cookie
+(`hiena_inspector`), and `/api/*` accepts `Authorization: Bearer <token>`, the cookie, or the query token.
+`GET /health` is unauthenticated; all other routes require auth; only `GET`/`HEAD` are accepted (`POST` returns
+405). API endpoints return redacted presenter output for engagement/scope, flows, flow detail (with
+`bodyLimit`), evidence, and findings. The UI is a single vanilla HTML/JS page using `textContent` (no
+`innerHTML`), no React/Chord dependency. The inspector is runtime-only, stopped when the engagement switches or
+the service closes, and audited (`inspector_started`/`inspector_stopped`).
+
+**Consequences:** read-only by construction (no mutation routes); browser/CLI access requires the token URL;
+desktop shell remains deferred.
+
+## D18 — Personal Chrome bridge: dependency-free loopback WebSocket, hashed install tokens, shared-tab handles
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Personal Chrome cannot be driven via remote debugging on the default profile; users must explicitly
+share individual tabs while unshared tabs stay private.
+
+**Decision:** `ExtensionBridge` (`packages/hiena-core/src/browser/extension-bridge.ts`) runs a dependency-free
+RFC6455 server (`ws-server.ts`) on `127.0.0.1` (default port 7633). `chrome_pair` creates a one-time
+alphanumeric pairing code valid 10 minutes and returns the URL and expiry; the extension connects outbound with
+the code and receives a per-install token whose SHA-256 hash is persisted in `$HIENA_HOME/chrome-clients.json`
+(0600) with client name and timestamp. The MV3 extension (`extensions/hiena-chrome/`, permissions `debugger`,
+`storage`, `tabs`) stores the token in `chrome.storage.local`, shares only tabs the user explicitly selects,
+attaches `chrome.debugger` to those tabs alone, and sends URL/title only for shared tabs; unshared tabs' URLs
+never leave the extension. Shared tabs are registered in the browser controller as `tab_*` handles over an
+extension transport, with CDP commands/events relayed through the bridge and the same network capture pipeline;
+detach/close/stop-sharing removes the handle (subsequent calls fail `tab_not_found`). The browser controller now
+attaches lazily (`BrowserController.attach`) so opening the bridge does not launch dedicated Chrome; the
+dedicated Chrome still starts on the first dedicated `browser_open`. Bridge/pairing/shared-tab state is
+runtime-only; tokens persist. Control actions `chrome_pair`/`chrome_status`/`chrome_stop` are CLI-only and
+audited (`chrome_pair_code_created`, `chrome_bridge_stopped`).
+
+**Consequences:** personal mode requires loading an unpacked extension and clicking share per tab; Chrome shows
+its debugging infobar; DevTools being open on a tab may block attach (reported as a tool/bridge error).
