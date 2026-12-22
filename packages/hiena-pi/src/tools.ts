@@ -395,4 +395,33 @@ export const TOOLS: HienaToolSpec[] = [
 			check: VALIDATION_CHECK_SCHEMA,
 		}),
 	},
+	{
+		name: "recon_endpoints",
+		label: "Recon Endpoints",
+		description:
+			"Deterministically extract endpoint candidates from captured HTML/JS/JSON response bodies without sending requests; each candidate is marked with rule-level inScope for GET.",
+		parameters: Type.Object({
+			flowIds: Type.Optional(Type.Array(Type.String())),
+			limit: Type.Optional(Type.Integer()),
+		}),
+	},
+	{
+		name: "fuzz_batch",
+		label: "Fuzz Batch",
+		description:
+			"Replay one stored flow once per payload from a user-owned CLI payload set with bounded limits, per-request scope/rate checks, manual redirects, and flow recording; stops on cancel.",
+		parameters: Type.Object({
+			flowId: Type.String(),
+			payloadSet: Type.String(),
+			placement: Type.Union([
+				Type.Object({ kind: Type.Literal("url"), template: Type.String() }),
+				Type.Object({ kind: Type.Literal("body"), template: Type.String() }),
+				Type.Object({ kind: Type.Literal("query"), name: Type.String() }),
+				Type.Object({ kind: Type.Literal("header"), name: Type.String() }),
+			]),
+			limit: Type.Optional(Type.Integer()),
+			concurrency: Type.Optional(Type.Integer()),
+			timeoutMs: Type.Optional(Type.Number()),
+		}),
+	},
 ];

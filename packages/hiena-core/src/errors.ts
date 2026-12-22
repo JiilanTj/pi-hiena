@@ -14,6 +14,7 @@ export type HienaErrorCode =
 	| "evidence_not_found"
 	| "finding_not_found"
 	| "credential_not_found"
+	| "payload_not_found"
 	| "proxy_unavailable"
 	| "service_unavailable"
 	| "internal";

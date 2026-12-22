@@ -65,6 +65,35 @@ export class ArtifactStore {
 		}
 	}
 
+	/** Reads at most `maxBytes` from an artifact; returns null when the file is missing. */
+	async readPrefix(hash: string, maxBytes: number): Promise<{ bytes: Buffer; truncated: boolean } | null> {
+		const file = this.pathFor(hash);
+		let handle: Awaited<ReturnType<typeof fs.open>>;
+		try {
+			handle = await fs.open(file, "r");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		}
+		try {
+			const stats = await handle.stat();
+			const size = Math.min(stats.size, Math.max(0, Math.floor(maxBytes)));
+			const buffer = Buffer.allocUnsafe(size);
+			let offset = 0;
+			while (offset < size) {
+				const read = await handle.read(buffer, offset, size - offset, offset);
+				if (read.bytesRead === 0) break;
+				offset += read.bytesRead;
+			}
+			return {
+				bytes: offset === size ? buffer : buffer.subarray(0, offset),
+				truncated: stats.size > size || offset < size,
+			};
+		} finally {
+			await handle.close();
+		}
+	}
+
 	/** Reads an artifact synchronously (used by sync store paths and tests). */
 	readSync(hash: string): Buffer | null {
 		const file = this.pathFor(hash);

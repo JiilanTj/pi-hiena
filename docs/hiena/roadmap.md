@@ -15,9 +15,10 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 | 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI (implemented 2026-12-22) |
 | 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking (implemented 2026-12-22) |
 | 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates (implemented 2026-12-22) |
-| 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples |
+| 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples (implemented 2026-12-22) |
 | 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export |
 | 6 | Isolation and macOS hardening | Sandboxed shell/VM execution for untrusted work, strict profile, packaging |
+| 7 | Human-in-the-loop E2E acceptance | Manual script for checks needing a person: Chrome extension pairing/sharing, login/MFA/CAPTCHA, CA trust prompt, real-provider standalone runtime, packaging smoke (D21) |
 
 ## Phase 0: design (done with this change)
 
@@ -140,7 +141,8 @@ bridge is a dependency-free RFC6455 loopback WebSocket server (default port 7633
 codes, hashed per-install tokens in `$HIENA_HOME/chrome-clients.json` (0600), and per-tab `chrome.debugger`
 sharing; the browser controller attaches lazily and maps shared tabs onto the same `tab_*` handles. Tests cover
 durable persistence/restart, approval allow/deny/restart, credential injection/redaction, inspector auth/redaction,
-and extension pairing/tab sharing (with a local WebSocket test client).
+and extension pairing/tab sharing (with a local WebSocket test client). Human-touch acceptance checks (real Chrome
+extension pairing/sharing, real-provider `hiena run`/`hiena chat`) are deferred to Phase 7 per D21.
 
 Deliverables:
 
@@ -159,6 +161,25 @@ or audit; extension shares only the chosen tab, detaching breaks tool calls clea
 reach the service.
 
 ## Phase 4: recon and controlled fuzzing
+
+Status: implemented 2026-12-22. Implementation notes: `packages/hiena-core/src/recon/extract.ts` is a pure,
+bounded extractor for HTML attributes/scripts, JavaScript quoted strings/bare URLs, and JSON string values
+(no DOM parser, no target JS execution); `recon_endpoints` scans explicit flow ids or the 50 most recent
+response-body flows, resolves candidates against each source flow URL, sorts/dedupes them, and marks `inScope`
+with the scope rule engine for GET plus literal private-address checks (no DNS during extraction). Payload sets
+are user-owned via `hiena payload add|list|remove` (stdin JSON array or one per line; schema version 3 table
+`payload_sets`; controls `payload_add`/`payload_list`/`payload_remove`; audit `payload_set_added`/`removed`);
+the `fuzz_batch` tool replays a stored flow raw per selected payload with `url`/`query`/`header`/`body` placements,
+defaults 20 requests / concurrency 1 (max 100 / 8), preflights scope rules before any send, waits on rate limits,
+passes an AbortSignal into the guarded HTTP client (cancelled in-flight flows record error code `cancelled`),
+and records every request as a `replay` flow plus a `fuzz_batch` audit summary. Recipes live in
+`docs/hiena/recipes.md` and are extracted and run offline via `@earendil-works/pi-codemode` in
+`packages/hiena-core/test/recipes.test.ts`. `npm run bench:flow-search` in `packages/hiena-core` seeds 100k flows
+and measures p50/p95 for recent/host/status/composite/urlText/source filters against the 50 ms p95 budget
+(added composite `(response_status|source|request_method, started_at DESC, id DESC)` indexes; local run is under
+1.5 ms p95 per scenario). Tests cover extraction determinism/decoding/scope marking/bounds, fuzz placements,
+scope preflight, rate/concurrency compliance, cancellation and flow/audit recording, CLI payload commands, and
+recipes.
 
 Deliverables: `recon_endpoints` deterministic extractor (HTML/JS/JSON, bounded, in-scope marking); a bounded
 intruder/fuzz capability (CLI-driven payload sets + concurrency + rate limits + result storage as flows) exposed
@@ -189,6 +210,22 @@ sandbox, optional signed/notarized desktop shell (Tauri decision recorded), secu
 Acceptance: strict-mode engagement cannot make outbound requests outside scope even through shell tools (tested
 against a canary listener); docs state the exact residual risks; no release claims exceed tested behavior.
 
+## Phase 7: human-in-the-loop E2E acceptance
+
+Status: planned (dedicated final phase, D21). Human-touch checks from earlier phases are tracked here instead of
+blocking automated suite completion:
+
+- Phase 3 deferred checks: load `extensions/hiena-chrome` unpacked in personal Chrome, pair with
+  `hiena chrome pair`, share a real tab, confirm `browser_tabs`/tools work and detach/close produces `tab_not_found`,
+  and confirm unshared tabs' URLs/titles never reach the service (verify audit/bridge state); run `hiena run` and
+  `hiena chat` against a real model provider with approval prompts (allow/deny) and restart resume; verify
+  Keychain credential add/use with real macOS Keychain prompts.
+- Manual script for login/MFA/CAPTCHA in headed dedicated Chrome, proxy CA trust/untrust macOS auth prompt and
+  proxy browsing, inspector in a real browser, and packaging smoke on a clean macOS user account.
+
+Acceptance: each item has a recorded result (pass/fail + notes) from a human operator on macOS; failures are filed
+as issues or fixed before release.
+
 ## Test strategy across phases
 
 - Unit tests for pure logic (scope matcher/canonicalization, policy validation, redaction, diff, check
@@ -202,8 +239,9 @@ against a canary listener); docs state the exact residual risks; no release clai
   beyond obvious test tokens; assertions check their absence in output.
 - Repo conventions: tests live in each package under `test/`, one file per source mechanism by concept;
   shared-worker rules in root `AGENTS.md` apply (`vitest.shared-setup.ts`, isolated files marked when needed).
-- Benchmarks: flow search and snapshot latency budgets from design.md are measured in phase 1 benches, not
-  guessed.
+- Benchmarks: flow search and snapshot latency budgets from design.md are measured by benches, not guessed;
+  `packages/hiena-core/test/flow-search-bench.ts` (`npm run bench:flow-search`) reports p50/p95 at 100k flows
+  against the 50 ms p95 budget.
 
 ## Resolved during phase 1 implementation
 

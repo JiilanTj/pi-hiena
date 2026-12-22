@@ -4,14 +4,17 @@ Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). 
 Chrome, captured HTTP traffic, scope-checked request replay and diffing, evidence capture, and findings that need
 a reproducible validation before they count as verified.
 
-Status (2026-12-22): phases 1-3 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
+Status (2026-12-22): phases 1-4 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
 and `apps/hiena` (store, scope engine, guarded HTTP, dedicated Chrome/CDP, flows, replay/diff,
 evidence/findings/verify, audit, service socket, Pi extension, CLI, tests). Phase 2 adds the mitmproxy sidecar
 with HTTP/WebSocket capture, `flow_messages`, `proxy_status`, CA commands, `browser.subresourcePolicy:
 "block_outside"`, drop accounting, and `hiena gc`. Phase 3 adds the standalone Durable runtime (`hiena run` /
 `hiena chat` with approval gates), the loopback read-only web inspector, macOS Keychain credential profiles,
-and the personal-Chrome MV3 extension bridge (`hiena chrome pair`). Phases 4-6 remain planned. The documents
-here are the binding plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
+and the personal-Chrome MV3 extension bridge (`hiena chrome pair`). Phase 4 adds deterministic static
+`recon_endpoints` extraction, CLI-owned payload sets (`hiena payload`) with the bounded `fuzz_batch` tool,
+offline code mode recipes ([recipes.md](recipes.md)), and the 100k-row `flow_search` bench. Phases 5-7 remain
+planned, including Phase 7 for human-in-the-loop E2E checks. The documents here are the binding plan and rules;
+the upstream Pi docs stay in `README.md` and `packages/*/docs`.
 
 ## Reading path
 
@@ -21,7 +24,8 @@ here are the binding plan and rules; the upstream Pi docs stay in `README.md` an
 | [security.md](security.md) | Threat model, scope enforcement, redaction, credential handling, trust boundaries, audit |
 | [tools.md](tools.md) | Model-facing tool catalog: inputs, outputs, semantics, errors, limits |
 | [data-model.md](data-model.md) | Engagement directory, SQLite schema, scope policy JSON, IDs, artifacts, redaction rules |
-| [roadmap.md](roadmap.md) | Phases 0-6 with deliverables, acceptance criteria, and test strategy |
+| [recipes.md](recipes.md) | Runnable code mode recipe examples (recon/probe, bounded fuzz), tested offline |
+| [roadmap.md](roadmap.md) | Phases 0-7 with deliverables, acceptance criteria, and test strategy |
 | [decisions.md](decisions.md) | Decision log; later entries supersede earlier ones |
 
 Read `README.md`, `design.md`, `security.md` and `decisions.md` in full before changing Hiena code or docs. Read
@@ -46,6 +50,9 @@ and the agent process:
 - **Credentials**: macOS Keychain profiles injected at send time; model context, logs, and audit see only names.
 - **Standalone runtime and inspector**: durable engagement conversations on Durable with configurable approval
   gates, plus a loopback read-only web inspector behind a per-run token.
+- **Recon and bounded fuzzing**: deterministic offline endpoint extraction from captured bodies
+  (`recon_endpoints`), user-owned CLI payload sets (`hiena payload`), and scope/rate-checked `fuzz_batch` replays
+  that record every request and stop on cancel.
 - **Audit**: every tool call, scope change, active request, credential use, evidence and finding transition.
 
 ## Layout
@@ -53,12 +60,13 @@ and the agent process:
 New work lives in fork-owned paths. Upstream packages are not renamed or restructured.
 
 ```text
-packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, credentials, inspector, service
+packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, credentials, inspector, recon, fuzz, service
   sidecars/mitmproxy/addon.py        mitmproxy addon (Python) shipped with hiena-core (phase 2)
+  test/flow-search-bench.ts          flow_search 100k-row benchmark (npm run bench:flow-search)
 packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (shared schemas in src/tools.ts)
 apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, durable standalone runtime (run/chat)
 extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
-docs/hiena/                          this documentation
+docs/hiena/                          this documentation (including recipes.md)
 ```
 
 ## Ground rules

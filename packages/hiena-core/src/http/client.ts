@@ -39,6 +39,7 @@ export interface HttpRequestSpec {
 	timeoutMs: number;
 	verifyHop: HopCheck;
 	captureCap?: number;
+	signal?: AbortSignal;
 }
 
 const HOP_BY_HOP = new Set([
@@ -64,6 +65,7 @@ export async function sendGuardedRequest(spec: HttpRequestSpec): Promise<HttpSen
 	let retryCount = 0;
 
 	for (let hopIndex = 0; hopIndex < maxHops; hopIndex++) {
+		if (spec.signal?.aborted && hopIndex > 0) return { kind: "completed", hops };
 		const check = await spec.verifyHop(url.url, method);
 		if (check.kind === "denied") {
 			return {
@@ -95,6 +97,7 @@ export async function sendGuardedRequest(spec: HttpRequestSpec): Promise<HttpSen
 			address: pin,
 			timeoutMs: spec.timeoutMs,
 			captureCap,
+			...(spec.signal === undefined ? {} : { signal: spec.signal }),
 		});
 		hops.push(hop);
 		if (hop.error !== undefined || hop.response === undefined) return { kind: "completed", hops };
@@ -151,6 +154,7 @@ interface PerformHopOptions {
 	address: string;
 	timeoutMs: number;
 	captureCap: number;
+	signal?: AbortSignal;
 }
 
 function buildRequestRecord(
@@ -171,11 +175,19 @@ function buildRequestRecord(
 }
 
 async function performHop(options: PerformHopOptions): Promise<HttpHopResult> {
-	const { method, url, body, address, timeoutMs, captureCap } = options;
+	const { method, url, body, address, timeoutMs, captureCap, signal } = options;
 	const startedAt = Date.now();
 	const requestHeaders = finalizeRequestHeaders(options.headers, url, body);
 	const requestRecord = buildRequestRecord(method, url, requestHeaders, body);
 	if (isIP(address) === 0) throw new HienaError("internal", `Invalid pinned address: ${address}`);
+	if (signal?.aborted) {
+		return {
+			startedAt,
+			durationMs: 0,
+			request: requestRecord,
+			error: { code: "cancelled", message: "Request cancelled" },
+		};
+	}
 
 	const requestFn: (options: HttpsRequestOptions, callback: (res: IncomingMessage) => void) => ClientRequest =
 		url.scheme === "https" ? httpsRequest : httpRequest;
@@ -192,12 +204,30 @@ async function performHop(options: PerformHopOptions): Promise<HttpHopResult> {
 		let settled = false;
 		let timedOut = false;
 		let response: IncomingMessage | undefined;
+		let request: ClientRequest | undefined;
+		let timer: NodeJS.Timeout | undefined;
 		const finish = (result: HttpHopResult) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
+			if (timer !== undefined) clearTimeout(timer);
+			if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
 			resolve(result);
 		};
+		const onAbort =
+			signal === undefined
+				? undefined
+				: () => {
+						if (settled) return;
+						finish({
+							startedAt,
+							durationMs: Date.now() - startedAt,
+							request: requestRecord,
+							error: { code: "cancelled", message: "Request cancelled" },
+						});
+						request?.destroy();
+						response?.destroy();
+					};
+		if (signal !== undefined && onAbort !== undefined) signal.addEventListener("abort", onAbort, { once: true });
 		const req = requestFn(requestOptions, (res) => {
 			response = res;
 			const status = res.statusCode ?? 0;
@@ -249,11 +279,13 @@ async function performHop(options: PerformHopOptions): Promise<HttpHopResult> {
 					});
 				});
 		});
-		const timer = setTimeout(() => {
+		request = req;
+		timer = setTimeout(() => {
 			timedOut = true;
 			req.destroy();
 			response?.destroy();
 		}, timeoutMs);
+		if (signal?.aborted) onAbort?.();
 		req.on("error", (error) => {
 			finish({
 				startedAt,

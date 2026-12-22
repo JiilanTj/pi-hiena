@@ -2,9 +2,10 @@
 
 import type { WaitForSpec } from "../browser/controller.ts";
 import { diffFlows, diffInputFromFlow, type FlowDiff } from "../diff.ts";
-import { HienaError } from "../errors.ts";
+import { HienaError, toHienaError } from "../errors.ts";
 import { type HopCheck, sendGuardedRequest } from "../http/client.ts";
 import { clampLimit, LIMITS } from "../limits.ts";
+import { validatePayloadSetName } from "../payloads/payload-sets.ts";
 import {
 	type PresentedEvidence,
 	type PresentedFlowResult,
@@ -13,6 +14,8 @@ import {
 	presentFlowDetails,
 	presentFlowResult,
 } from "../presenter.ts";
+import { extractEndpoints, type ReconFlowInput } from "../recon/extract.ts";
+import { checkScopePolicyOnly } from "../scope/check.ts";
 import { normalizeHttpUrl, normalizeMethod } from "../scope/policy.ts";
 import { recordExchange } from "../store/flow-recorder.ts";
 import { isSensitiveHeader } from "../store/redaction.ts";
@@ -40,7 +43,7 @@ import {
 	requireStringArray,
 } from "./args.ts";
 import type { ToolContent, ToolResult } from "./protocol.ts";
-import type { HienaService, ToolCallContext } from "./service.ts";
+import type { ActionAdmission, HienaService, ToolCallContext } from "./service.ts";
 
 const SEVERITIES: readonly FindingSeverity[] = ["info", "low", "medium", "high", "critical"];
 const FINDING_STATUSES: readonly FindingStatus[] = ["hypothesis", "reproduced", "verified", "rejected"];
@@ -100,6 +103,10 @@ export async function dispatchToolHandler(
 			return handleBrowserClose(service, rawArgs);
 		case "http_send":
 			return handleHttpSend(service, rawArgs, context);
+		case "recon_endpoints":
+			return await handleReconEndpoints(service, rawArgs);
+		case "fuzz_batch":
+			return await handleFuzzBatch(service, rawArgs, context);
 		case "flow_search":
 			return handleFlowSearch(service, rawArgs);
 		case "flow_get":
@@ -382,9 +389,13 @@ interface GuardedResult {
 	hops: FlowRecord[];
 }
 
-async function runGuardedRequest(service: HienaService, params: GuardedRequestParams): Promise<GuardedResult> {
+async function runGuardedRequest(
+	service: HienaService,
+	params: GuardedRequestParams,
+	options: { admission?: ActionAdmission; signal?: AbortSignal } = {},
+): Promise<GuardedResult> {
 	const engagement = service.engagement();
-	const admission = await service.admitAction(params.url, params.method);
+	const admission = options.admission ?? (await service.admitAction(params.url, params.method));
 	if (admission.kind === "dns_failure") {
 		const flow = await recordExchange(
 			engagement.store,
@@ -428,6 +439,7 @@ async function runGuardedRequest(service: HienaService, params: GuardedRequestPa
 			timeoutMs: params.timeoutMs,
 			verifyHop,
 			captureCap: LIMITS.captureBodyHttpMax,
+			...(options.signal === undefined ? {} : { signal: options.signal }),
 		});
 		const hops: FlowRecord[] = [];
 		let parentForNext = params.parentFlowId ?? null;
@@ -590,17 +602,327 @@ async function handleHttpSend(service: HienaService, rawArgs: unknown, context: 
 		const flow = await sendInTabAndRecord(service, { tab: auth.tab, method, url, headers, body, timeoutMs }, "http");
 		return jsonResult(await presentResultForFlow(service, flow));
 	}
-	void context;
-	const { final } = await runGuardedRequest(service, {
-		method,
-		url,
-		headers,
-		body,
-		redirects,
-		timeoutMs,
-		source: "http",
-	});
+	const { final } = await runGuardedRequest(
+		service,
+		{
+			method,
+			url,
+			headers,
+			body,
+			redirects,
+			timeoutMs,
+			source: "http",
+		},
+		context.signal === undefined ? {} : { signal: context.signal },
+	);
 	return jsonResult(await presentResultForFlow(service, final));
+}
+
+async function handleReconEndpoints(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["flowIds", "limit"], "recon_endpoints");
+	const limit = clampLimit(optionalNumber(args, "limit"), LIMITS.reconCandidatesDefault, 1, LIMITS.reconCandidatesMax);
+	const engagement = service.engagement();
+	const flows: FlowRecord[] = [];
+	if (args.flowIds !== undefined) {
+		const flowIds = requireStringArray(args, "flowIds", "flowIds");
+		if (flowIds.length > LIMITS.reconFlowIdsMax) {
+			throw new HienaError("invalid_arguments", `flowIds exceeds ${LIMITS.reconFlowIdsMax} entries`);
+		}
+		const seen = new Set<string>();
+		for (const flowId of flowIds) {
+			if (seen.has(flowId)) continue;
+			seen.add(flowId);
+			const flow = engagement.store.getFlow(flowId);
+			if (flow === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
+			flows.push(flow);
+		}
+	} else {
+		const recent = engagement.store.searchFlows({}, LIMITS.flowSearchRowsMax).items;
+		for (const summary of recent) {
+			if (flows.length >= LIMITS.reconRecentFlowsMax) break;
+			const flow = engagement.store.getFlow(summary.id);
+			if (flow === undefined || flow.response === null) continue;
+			const body = flow.response.body;
+			if (body === null || body.unavailable || body.hash === null) continue;
+			flows.push(flow);
+		}
+	}
+	const inputs: ReconFlowInput[] = [];
+	for (const flow of flows) {
+		if (flow.response === null) continue;
+		const body = flow.response.body;
+		if (body === null || body.unavailable || body.hash === null) continue;
+		const prefix = await engagement.artifacts.readPrefix(body.hash, LIMITS.reconBodyBytesMax);
+		if (prefix === null) continue;
+		inputs.push({
+			id: flow.id,
+			requestUrl: flow.request.url,
+			mime: flow.response.mime,
+			bytes: prefix.bytes,
+			truncated: prefix.truncated || body.truncated,
+		});
+	}
+	const scope = engagement.currentScope();
+	const result = extractEndpoints(inputs, {
+		candidateLimit: limit,
+		isInScope: (url) => checkScopePolicyOnly(scope.policy, url, "GET").kind === "allowed",
+	});
+	return jsonResult({ candidates: result.candidates, truncated: result.truncated });
+}
+
+function setHeaderValue(headers: HeaderPair[], name: string, value: string): HeaderPair[] {
+	const lower = name.toLowerCase();
+	const result = headers.filter(([existing]) => existing.toLowerCase() !== lower);
+	result.push([name, value]);
+	return result;
+}
+
+async function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+	if (signal?.aborted) return false;
+	return await new Promise<boolean>((resolve) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+async function admitWithBackoff(
+	service: HienaService,
+	url: string,
+	method: string,
+	signal: AbortSignal | undefined,
+): Promise<ActionAdmission | null> {
+	for (;;) {
+		if (signal?.aborted) return null;
+		try {
+			return await service.admitAction(url, method);
+		} catch (error) {
+			const he = toHienaError(error);
+			if (he.code !== "rate_limited") throw he;
+			const retryAfter = typeof he.details?.retryAfterMs === "number" ? he.details.retryAfterMs : 25;
+			const slept = await abortableSleep(Math.min(Math.max(retryAfter, 1), 5000), signal);
+			if (!slept || signal?.aborted) return null;
+		}
+	}
+}
+
+type FuzzPlacement =
+	| { kind: "url"; template: string }
+	| { kind: "body"; template: string }
+	| { kind: "query"; name: string }
+	| { kind: "header"; name: string };
+
+interface FuzzResultItem {
+	index: number;
+	payload: string;
+	flowId?: string;
+	status?: number | null;
+	errorCode?: string;
+}
+
+interface PreparedFuzzRequest {
+	index: number;
+	payload: string;
+	method: string;
+	url: string;
+	headers: HeaderPair[];
+	body: Buffer | null;
+}
+
+function parseFuzzPlacement(value: unknown, method: string): FuzzPlacement {
+	const record = expectRecord(value, "placement");
+	const kind = requireEnum(record.kind, ["url", "body", "query", "header"] as const, "placement.kind");
+	if (kind === "url" || kind === "body") {
+		expectRecord(record, "placement", ["kind", "template"]);
+		const template = requireString(record, "template", "placement.template");
+		if (template.length > LIMITS.fuzzTemplateCharsMax) {
+			throw new HienaError(
+				"invalid_arguments",
+				`placement.template exceeds ${LIMITS.fuzzTemplateCharsMax} characters`,
+			);
+		}
+		if (!template.includes("{{payload}}")) {
+			throw new HienaError("invalid_arguments", "placement.template must contain {{payload}}");
+		}
+		if (kind === "body" && (method === "GET" || method === "HEAD")) {
+			throw new HienaError("invalid_arguments", "body placement requires a body-capable request method");
+		}
+		return { kind, template };
+	}
+	if (kind === "query") {
+		expectRecord(record, "placement", ["kind", "name"]);
+		const name = requireString(record, "name", "placement.name");
+		if (name === "" || name.length > 128 || /[\s#&=?\r\n]/.test(name)) {
+			throw new HienaError("invalid_arguments", "placement.name is not a valid query parameter name");
+		}
+		return { kind, name };
+	}
+	expectRecord(record, "placement", ["kind", "name"]);
+	const name = requireString(record, "name", "placement.name");
+	if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+		throw new HienaError("invalid_arguments", "placement.name is not a valid header name");
+	}
+	return { kind, name };
+}
+
+async function handleFuzzBatch(service: HienaService, rawArgs: unknown, context: ToolCallContext): Promise<ToolResult> {
+	const args = expectArgs(
+		rawArgs,
+		["flowId", "payloadSet", "placement", "limit", "concurrency", "timeoutMs"],
+		"fuzz_batch",
+	);
+	const flowId = requireString(args, "flowId");
+	const payloadSetName = validatePayloadSetName(requireString(args, "payloadSet"));
+	const limit = clampLimit(optionalNumber(args, "limit"), LIMITS.fuzzRequestsDefault, 1, LIMITS.fuzzRequestsMax);
+	const concurrency = clampLimit(
+		optionalNumber(args, "concurrency"),
+		LIMITS.fuzzConcurrencyDefault,
+		1,
+		LIMITS.fuzzConcurrencyMax,
+	);
+	const timeoutMs = clampLimit(
+		optionalNumber(args, "timeoutMs"),
+		LIMITS.httpTimeoutDefaultMs,
+		1,
+		LIMITS.httpTimeoutMaxMs,
+	);
+	const engagement = service.engagement();
+	const parent = engagement.store.getFlow(flowId);
+	if (parent === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
+	const items = engagement.store.getPayloadSet(payloadSetName);
+	if (items === undefined) {
+		throw new HienaError("payload_not_found", `Payload set not found: ${payloadSetName}`);
+	}
+	const placement = parseFuzzPlacement(args.placement, parent.request.method);
+	const selectedItems = items.slice(0, limit);
+	const base = await buildReplayRequest(service, parent, undefined, "raw", { kind: "inherit" });
+	const scope = engagement.currentScope();
+	const prepared: PreparedFuzzRequest[] = [];
+	for (let index = 0; index < selectedItems.length; index++) {
+		const payload = selectedItems[index] as string;
+		const method = base.method;
+		let url = base.url;
+		let headers = base.headers.map(([name, value]) => [name, value] as HeaderPair);
+		let body = base.body;
+		if (placement.kind === "url") {
+			try {
+				url = normalizeHttpUrl(placement.template.replaceAll("{{payload}}", payload)).url;
+			} catch {
+				throw new HienaError("invalid_arguments", `Payload index ${index} produced an invalid URL`);
+			}
+		} else if (placement.kind === "query") {
+			const parsed = new URL(url);
+			parsed.searchParams.set(placement.name, payload);
+			url = normalizeHttpUrl(parsed.toString()).url;
+		} else if (placement.kind === "header") {
+			headers = setHeaderValue(headers, placement.name, payload);
+		} else {
+			body = Buffer.from(placement.template.replaceAll("{{payload}}", payload), "utf8");
+		}
+		const check = checkScopePolicyOnly(scope.policy, url, method);
+		if (check.kind === "denied") {
+			throw new HienaError("scope_denied", check.message, {
+				reason: check.reason,
+				url: check.url,
+				payloadIndex: index,
+				...(check.ruleId === undefined ? {} : { ruleId: check.ruleId }),
+			});
+		}
+		prepared.push({ index, payload, method, url, headers, body });
+	}
+	const signal = context.signal;
+	const results: Array<FuzzResultItem | undefined> = new Array(prepared.length);
+	let next = 0;
+	let cancelled = false;
+	let fatal: unknown;
+	const worker = async (): Promise<void> => {
+		for (;;) {
+			if (fatal !== undefined) return;
+			if (signal?.aborted) {
+				cancelled = true;
+				return;
+			}
+			const index = next;
+			next += 1;
+			if (index >= prepared.length) return;
+			const item = prepared[index] as PreparedFuzzRequest;
+			let admission: ActionAdmission | null;
+			try {
+				admission = await admitWithBackoff(service, item.url, item.method, signal);
+			} catch (error) {
+				if (fatal === undefined) fatal = error;
+				return;
+			}
+			if (admission === null) {
+				cancelled = true;
+				return;
+			}
+			try {
+				const { final } = await runGuardedRequest(
+					service,
+					{
+						method: item.method,
+						url: item.url,
+						headers: item.headers,
+						body: item.body,
+						redirects: "manual",
+						timeoutMs,
+						source: "replay",
+						parentFlowId: parent.id,
+					},
+					{ admission, ...(signal === undefined ? {} : { signal }) },
+				);
+				results[index] = {
+					index,
+					payload: item.payload,
+					flowId: final.id,
+					status: final.response?.status ?? null,
+					...(final.error === null ? {} : { errorCode: final.error.code }),
+				};
+			} catch (error) {
+				if (fatal === undefined) fatal = error;
+				return;
+			}
+			if (signal?.aborted) {
+				cancelled = true;
+				return;
+			}
+		}
+	};
+	const workerCount = Math.max(1, Math.min(concurrency, prepared.length));
+	const workers: Array<Promise<void>> = [];
+	for (let index = 0; index < workerCount; index++) workers.push(worker());
+	await Promise.allSettled(workers);
+	if (fatal !== undefined) throw fatal;
+	const collected = results
+		.filter((item): item is FuzzResultItem => item !== undefined)
+		.sort((a, b) => a.index - b.index);
+	const details = {
+		payloadSet: payloadSetName,
+		flowId: parent.id,
+		selected: prepared.length,
+		attempted: collected.length,
+		cancelled,
+		results: collected,
+	};
+	service.audit("agent", "fuzz_batch", {
+		decision: cancelled ? "cancelled" : "ok",
+		scopeRevision: engagement.currentScope().revision,
+		detail: {
+			flowId: parent.id,
+			payloadSet: payloadSetName,
+			selected: prepared.length,
+			attempted: collected.length,
+			cancelled,
+		},
+	});
+	return jsonResult(details);
 }
 
 function parseFlowFilter(value: unknown): FlowSearchFilter {
@@ -860,17 +1182,20 @@ async function handleFlowReplay(
 		engagement.store.setFlowParent(flow.id, parent.id);
 		return jsonResult(await presentResultForFlow(service, flow));
 	}
-	void context;
-	const { final } = await runGuardedRequest(service, {
-		method: request.method,
-		url: request.url,
-		headers: request.headers,
-		body: request.body,
-		redirects,
-		timeoutMs,
-		source: "replay",
-		parentFlowId: parent.id,
-	});
+	const { final } = await runGuardedRequest(
+		service,
+		{
+			method: request.method,
+			url: request.url,
+			headers: request.headers,
+			body: request.body,
+			redirects,
+			timeoutMs,
+			source: "replay",
+			parentFlowId: parent.id,
+		},
+		context.signal === undefined ? {} : { signal: context.signal },
+	);
 	return jsonResult(await presentResultForFlow(service, final));
 }
 
@@ -1313,17 +1638,20 @@ async function handleFindingVerify(
 	const sourceFlow = engagement.store.getFlow(flowId);
 	if (sourceFlow === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
 	const request = await buildReplayRequest(service, sourceFlow, undefined, "raw");
-	void context;
-	const { final } = await runGuardedRequest(service, {
-		method: request.method,
-		url: request.url,
-		headers: request.headers,
-		body: request.body,
-		redirects: "manual",
-		timeoutMs: LIMITS.httpTimeoutDefaultMs,
-		source: "replay",
-		parentFlowId: sourceFlow.id,
-	});
+	const { final } = await runGuardedRequest(
+		service,
+		{
+			method: request.method,
+			url: request.url,
+			headers: request.headers,
+			body: request.body,
+			redirects: "manual",
+			timeoutMs: LIMITS.httpTimeoutDefaultMs,
+			source: "replay",
+			parentFlowId: sourceFlow.id,
+		},
+		context.signal === undefined ? {} : { signal: context.signal },
+	);
 	const evaluation = await evaluateValidationCheck(service, final, check);
 	const validation = engagement.store.insertValidation({
 		findingId,

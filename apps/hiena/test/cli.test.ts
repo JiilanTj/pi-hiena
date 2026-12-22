@@ -320,6 +320,28 @@ describe("hiena CLI", () => {
 			expect(await runCli(["credential", "add", "x"], credBad.io)).toBe(1);
 			expect(credBad.stderr()).toContain("Error [invalid_arguments]");
 
+			const payloadAdd = captureIo();
+			payloadAdd.setStdin("alpha\nbeta&gamma\n");
+			expect(await runCli(["payload", "add", "words"], payloadAdd.io)).toBe(0);
+			expect(JSON.parse(payloadAdd.stdout())).toEqual({ name: "words", count: 2 });
+			expect(payloadAdd.stderr()).toContain("payloads");
+			const payloadList = captureIo();
+			expect(await runCli(["payload", "list"], payloadList.io)).toBe(0);
+			expect(JSON.parse(payloadList.stdout())).toEqual({
+				payloadSets: [expect.objectContaining({ name: "words", count: 2 })],
+			});
+			const payloadJson = captureIo();
+			payloadJson.setStdin('["one", "two", "three"]');
+			expect(await runCli(["payload", "add", "json-set"], payloadJson.io)).toBe(0);
+			expect(JSON.parse(payloadJson.stdout())).toEqual({ name: "json-set", count: 3 });
+			const payloadBad = captureIo();
+			payloadBad.setStdin("");
+			expect(await runCli(["payload", "add", "empty"], payloadBad.io)).toBe(1);
+			expect(payloadBad.stderr()).toContain("Error [invalid_arguments]");
+			const payloadRemove = captureIo();
+			expect(await runCli(["payload", "remove", "words"], payloadRemove.io)).toBe(0);
+			expect(JSON.parse(payloadRemove.stdout())).toEqual({ removed: true });
+
 			const inspectorStart = captureIo();
 			expect(await runCli(["inspector", "start", "--port", "0"], inspectorStart.io)).toBe(0);
 			const match = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/.exec(inspectorStart.stdout());

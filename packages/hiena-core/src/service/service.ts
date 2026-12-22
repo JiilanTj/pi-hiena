@@ -19,6 +19,7 @@ import { HienaError, toHienaError } from "../errors.ts";
 import { type InspectorHandle, startInspectorServer } from "../inspector/inspector.ts";
 import { LIMITS } from "../limits.ts";
 import { type HienaPaths, resolveHienaPaths } from "../paths.ts";
+import { validatePayloadItems, validatePayloadSetName } from "../payloads/payload-sets.ts";
 import { ensureCaFiles, findMitmdump, readCaInfo, type SecurityRunner, trustCa, untrustCa } from "../proxy/ca.ts";
 import {
 	type ProxyFlowEnvelopeInput,
@@ -844,6 +845,43 @@ export class HienaService {
 				detail: { name, removed: secretRemoved || profileRemoved },
 			});
 			return { removed: secretRemoved || profileRemoved };
+		}
+		if (action === "payload_add") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "name" && key !== "items") {
+					throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+				}
+			}
+			const name = validatePayloadSetName(requireControlString(controlArgs, "name"));
+			const items = validatePayloadItems(controlArgs.items);
+			engagement.store.setPayloadSet(name, items);
+			this.audit("user", "payload_set_added", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { name, count: items.length },
+			});
+			return { name, count: items.length };
+		}
+		if (action === "payload_list") {
+			await this.refreshEngagement();
+			return controlJson({ payloadSets: this.engagement().store.listPayloadSets() });
+		}
+		if (action === "payload_remove") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "name") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+			}
+			const name = validatePayloadSetName(requireControlString(controlArgs, "name"));
+			const removed = engagement.store.removePayloadSet(name);
+			this.audit("user", "payload_set_removed", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { name, removed },
+			});
+			return { removed };
 		}
 		throw new HienaError("not_supported", `Unknown control action: ${action}`);
 	}

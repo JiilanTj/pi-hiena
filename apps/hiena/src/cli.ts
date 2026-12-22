@@ -20,6 +20,7 @@ import {
 	listEngagements,
 	openActiveEngagement,
 	parseCredentialInput,
+	parsePayloadSetInput,
 	presentEvidence,
 	presentFinding,
 	presentFlowDetails,
@@ -66,6 +67,9 @@ Commands:
   approval show                     Show tools that require user approval in the standalone runtime
   approval set --tool <name>...     Set the approval-gated tool list ("*" gates every tool)
   approval clear                    Clear the approval-gated tool list
+  payload add <name>                Read payload items from stdin (JSON array or one per line) for fuzz_batch
+  payload list                      List payload set names and counts
+  payload remove <name>             Delete a payload set
   run [--model provider/model] [--yes] <prompt...>
                                     Run one durable standalone session turn and print the answer
   chat [--model provider/model] [--yes]
@@ -154,6 +158,8 @@ async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<n
 			return await cmdChrome(rest, io, paths);
 		case "approval":
 			return await cmdApproval(rest, io, paths);
+		case "payload":
+			return await cmdPayload(rest, io, paths);
 		case "run":
 			return await cmdRun(rest, io, paths, false);
 		case "chat":
@@ -668,6 +674,33 @@ async function submitAndPrint(
 	const text = await settledAnswerText(runtime, settled);
 	io.stdout(`${text}\n`);
 	return true;
+}
+
+async function cmdPayload(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "list") {
+		if (rest.length > 0) throw new HienaError("invalid_arguments", "Usage: hiena payload list");
+		writeJson(io, await controlService("payload_list", { paths }));
+		return 0;
+	}
+	if (sub === "add") {
+		if (rest.length !== 1) {
+			throw new HienaError("invalid_arguments", "Usage: hiena payload add <name>  (payloads are read from stdin)");
+		}
+		const name = rest[0] as string;
+		if (io.readStdin === undefined) throw new HienaError("invalid_arguments", "stdin is not available");
+		io.stderr(`Enter payloads for "${name}" (JSON array or one per line), then end input (EOF):\n`);
+		const input = await io.readStdin();
+		const items = parsePayloadSetInput(input);
+		writeJson(io, await controlService("payload_add", { paths, args: { name, items } }));
+		return 0;
+	}
+	if (sub === "remove") {
+		if (rest.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena payload remove <name>");
+		writeJson(io, await controlService("payload_remove", { paths, args: { name: rest[0] } }));
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena payload <add|list|remove>");
 }
 
 async function cmdRun(args: string[], io: CliIo, paths: HienaPaths, chat: boolean): Promise<number> {

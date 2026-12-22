@@ -21,11 +21,12 @@ import type {
 	FlowSource,
 	FlowSummary,
 	HeaderPair,
+	PayloadSetSummary,
 	ValidationCheck,
 	ValidationRecord,
 } from "./types.ts";
 
-const SCHEMA_VERSION = "2";
+const SCHEMA_VERSION = "3";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -155,6 +156,12 @@ CREATE TABLE IF NOT EXISTS credential_profiles (
 	created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS payload_sets (
+	name TEXT PRIMARY KEY,
+	created_at INTEGER NOT NULL,
+	items_json TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS audit_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	at INTEGER NOT NULL,
@@ -169,6 +176,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
 	detail_json TEXT
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS idx_flows_response_status_started ON flows(response_status, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flows_source_started ON flows(source, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flows_request_method_started ON flows(request_method, started_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_events(at);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_events(action);
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_events(session_id);
@@ -449,6 +459,52 @@ export class HienaStore {
 	/** Removes a credential profile name; returns whether it existed. */
 	removeCredentialProfile(name: string): boolean {
 		const result = this.db.prepare("DELETE FROM credential_profiles WHERE name = ?").run(name);
+		return Number(result.changes) > 0;
+	}
+
+	/** Replaces one user-created payload set. */
+	setPayloadSet(name: string, items: string[]): void {
+		this.db
+			.prepare(
+				`INSERT INTO payload_sets(name, created_at, items_json) VALUES (?, ?, ?)
+				ON CONFLICT(name) DO UPDATE SET created_at = excluded.created_at, items_json = excluded.items_json`,
+			)
+			.run(name, Date.now(), JSON.stringify(items));
+	}
+
+	/** Reads a payload set's items, or undefined when the name does not exist. */
+	getPayloadSet(name: string): string[] | undefined {
+		const row = this.db.prepare("SELECT items_json FROM payload_sets WHERE name = ?").get(name) as Row | undefined;
+		if (row === undefined) return undefined;
+		try {
+			const parsed = JSON.parse(stringField(row, "items_json")) as unknown;
+			if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return parsed as string[];
+		} catch {
+			// fall through to corrupt error
+		}
+		throw new HienaError("internal", `Payload set is corrupt: ${name}`);
+	}
+
+	/** Lists payload set names and counts (never items). */
+	listPayloadSets(): PayloadSetSummary[] {
+		const rows = this.db
+			.prepare("SELECT name, created_at, items_json FROM payload_sets ORDER BY name ASC")
+			.all() as Row[];
+		return rows.map((row) => {
+			let count = 0;
+			try {
+				const parsed = JSON.parse(stringField(row, "items_json")) as unknown;
+				if (Array.isArray(parsed)) count = parsed.length;
+			} catch {
+				// report zero for a corrupt row
+			}
+			return { name: stringField(row, "name"), count, createdAt: numberField(row, "created_at") };
+		});
+	}
+
+	/** Removes a payload set; returns whether it existed. */
+	removePayloadSet(name: string): boolean {
+		const result = this.db.prepare("DELETE FROM payload_sets WHERE name = ?").run(name);
 		return Number(result.changes) > 0;
 	}
 

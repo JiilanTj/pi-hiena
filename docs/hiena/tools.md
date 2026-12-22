@@ -1,8 +1,9 @@
 # Hiena tools
 
-Status: implemented for phases 1-3. Inputs/outputs below describe the implemented model-facing contracts (schemas
+Status: implemented for phases 1-4. Inputs/outputs below describe the implemented model-facing contracts (schemas
 in `packages/hiena-pi/src/tools.ts`); exact JSON Schema / TypeBox definitions land with the implementation. Tool
 availability is phased (see [roadmap.md](roadmap.md)); calling an unavailable tool returns `not_supported`.
+Runnable code mode examples are in [recipes.md](recipes.md).
 
 All tools act on the single active engagement of the service. There is no `engagement` parameter anywhere, by
 design (see [security.md](security.md#model-capability-limits)).
@@ -17,7 +18,7 @@ design (see [security.md](security.md#model-capability-limits)).
 - **Errors** are returned as text starting with `Error [<code>]: <message>` plus `details: { code, ... }`. Codes
   used across tools: `engagement_missing`, `scope_denied`, `rate_limited`, `invalid_arguments`, `not_supported`,
   `browser_unavailable`, `tab_not_found`, `ref_stale`, `flow_not_found`, `evidence_not_found`,
-  `finding_not_found`, `credential_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
+  `finding_not_found`, `credential_not_found`, `payload_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
   `reason` (`not_in_scope`, `method_not_allowed`, `port_not_allowed`, `scheme_not_allowed`,
   `private_address`, `redirect_blocked`) and the normalized URL; blocked actions are audited, never secret.
 - **Engagement** is implicit. `scope_status` returns the active engagement and policy.
@@ -45,6 +46,10 @@ by these limits; they apply to what is returned to the model.
 | Diff preview | 16 KiB | 64 KiB |
 | `browser_wait` timeout | 10 s | 60 s (or 10 min for `kind: "user"`) |
 | `http_send` / `flow_replay` timeout | 30 s | 120 s |
+| `recon_endpoints` candidate rows | 50 | 200 |
+| `recon_endpoints` scan body / total / recent flows / explicit flowIds | 256 KiB body, 2 MiB total, 50 recent, 100 ids | hard caps |
+| `hiena payload add` set | — | 500 items, 2048 chars/item, 256 KiB input |
+| `fuzz_batch` requests / concurrency / template | 20 requests, 1 concurrent, manual redirects | 100 requests, 8 concurrent (also capped by policy `maxConcurrent`), 4096-char template |
 
 ## Tool lifecycle
 
@@ -402,6 +407,55 @@ or path.
 }
 ```
 
+### `fuzz_batch`
+
+Bounded replay batch against one stored flow, driven by a user-created payload set (`hiena payload add <name>`
+stores items via CLI; the model can only reference the set name). Builds each request from the base flow raw
+transport (inheriting stored headers/body like `flow_replay`), applies one placement per selected payload, and
+sends through the guarded HTTP client with `redirects: "manual"` only. Each request is validated against the
+current scope (rules preflight all URLs before the first send; per-request admission runs the full scope/DNS
+check) and rate/concurrency limiter; rate-limit replies wait on `retryAfterMs` instead of failing the batch.
+Every request is recorded as a `replay` flow with `parentFlowId = flowId` (network errors included), plus a
+`fuzz_batch` audit summary. Cancellation (adapter cancel/AbortSignal) aborts in-flight requests (their flows
+record `error_code: "cancelled"`), stops scheduling new payloads, and returns `cancelled: true` with partial
+`results`. Placement kinds: `url` and `body` templates must contain `{{payload}}`; `query` replaces/appends the
+named query parameter; `header` sets/replaces a header name. `body` placement requires a body-capable method
+(not GET/HEAD). The tool has no scope/rate overrides; users can gate it with
+`hiena approval set --tool fuzz_batch` in the standalone runtime.
+
+```ts
+{
+  flowId: string,
+  payloadSet: string,
+  placement:
+    | { kind: "url", template: string }
+    | { kind: "body", template: string }
+    | { kind: "query", name: string }
+    | { kind: "header", name: string },
+  limit?: number,          // payloads selected from the set; default 20, max 100
+  concurrency?: number,    // worker count; default 1, max 8 (also bounded by policy maxConcurrent)
+  timeoutMs?: number       // per request; default 30 s, max 120 s
+}
+→ {
+  payloadSet: string,
+  flowId: string,          // base flow id
+  selected: number,        // payloads prepared (min(limit, set size))
+  attempted: number,       // requests admitted/recorded (includes network/cancel errors)
+  cancelled: boolean,
+  results: Array<{
+    index: number,         // payload index in the set
+    payload: string,
+    flowId?: string,       // replay flow id when the request was recorded
+    status?: number | null,
+    errorCode?: string     // network/scope/timeout/cancelled errors recorded on the flow
+  }>
+}
+```
+
+Missing payload sets return `payload_not_found`; a URL produced by a payload that violates scope returns
+`scope_denied` with `details.payloadIndex` before any request is sent. Payload set names match
+`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`; items are non-empty, CR/LF-free, at most 2048 characters.
+
 ## Evidence and finding tools
 
 ### `evidence_save`
@@ -554,12 +608,20 @@ Exact rule shape is in [data-model.md](data-model.md#scope-policy). There is no 
 
 ## Recon tools
 
-### `recon_endpoints` (phase 4)
+### `recon_endpoints`
 
 Extracts endpoint candidates deterministically from captured response bodies (HTML, JavaScript, JSON) without
-sending requests. Sources are the given flows or the most recent matching flows. Quotes/URL-escapes are decoded
-with bounds; duplicates are grouped. Each candidate is marked with whether the current scope would allow it
-(using the same scope engine). The model can then probe in-scope candidates with `http_send`.
+sending requests or executing target JS. Sources are `flowIds` (max 100) or, when omitted, the 50 most recent
+flows with response bodies. HTML scans URL-bearing attributes (`href`, `src`, `action`, `formaction`, `poster`),
+inline `<script>` contents, and bare absolute URLs; JavaScript scans quoted string literals (backslash/Unicode
+escapes decoded) and bare absolute URLs; JSON walks string values (malformed JSON falls back to text scanning).
+Relative candidates resolve against the source flow's request URL, normalize with the URL rules (http/https
+only, no fragments or embedded credentials), are grouped with sorted `sourceFlows`, and returned sorted by URL.
+Duplicate URLs group flows. `inScope` comes from the scope rule engine for `GET` (deny-wins, safe method,
+scheme/port/path rules) plus literal private-address checks; DNS is not resolved during extraction, so `inScope`
+is a hint and probing still runs full scope/DNS checks. Scan bounds (256 KiB/body, 2 MiB total, 1000 unique
+candidates, candidate limit) set `truncated`. Flow artifacts that are missing or unavailable are skipped; the
+call is read-only and writes no flow, only the normal `tool_call` audit.
 
 ```ts
 { flowIds?: string[], limit?: number }
@@ -567,7 +629,7 @@ with bounds; duplicates are grouped. Each candidate is marked with whether the c
   candidates: Array<{
     url: string,
     host: string,
-    path: string,
+    path: string,              // pathname + query as normalized
     sourceFlows: string[],
     inScope: boolean
   }>,
@@ -575,10 +637,12 @@ with bounds; duplicates are grouped. Each candidate is marked with whether the c
 }
 ```
 
-## Code mode example
+## Code mode examples
 
-Scripts orchestrate tools without flooding context. The example searches in-scope captured flows, replays one
-with a changed parameter, and diffs the responses; the model sees only the compact return value:
+Scripts orchestrate tools without flooding context. Runnable recipes (recon then probe, bounded fuzz batch)
+live in [recipes.md](recipes.md) and are exercised offline by `packages/hiena-core/test/recipes.test.ts`. The
+example below searches in-scope captured flows, replays one with a changed parameter, and diffs the responses;
+the model sees only the compact return value:
 
 ```js
 const hits = await tools.flow_search({

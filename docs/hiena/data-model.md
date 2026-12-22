@@ -1,7 +1,8 @@
 # Hiena data model
 
-Status: proposed schema for phase 1. SQL names are indicative; column sets and invariants are the contract.
-Security requirements (redaction, permissions, trust boundaries) are in [security.md](security.md).
+Status: schema phases 1-4 (schema version 3). SQL names are indicative; column sets and invariants are the
+contract. Security requirements (redaction, permissions, trust boundaries) are in
+[security.md](security.md).
 
 ## Principles
 
@@ -44,8 +45,9 @@ Tables below are the phase 1 minimum; later phases add columns/tables through ex
 Key/value engagement metadata: `schema_version`, `engagement_id`, `name`, `created_at`, and JSON settings
 (`config_json`: proxy toggle defaults, browser defaults, redaction extras). Schema version 2 adds the
 `credential_profiles` table and the `approval_tools` meta key (JSON array of tool names or `["*"]` gated by the
-standalone runtime's approval hook, user-managed via `hiena approval`). The engagement name is a label; policy
-lives in `scope_revisions`.
+standalone runtime's approval hook, user-managed via `hiena approval`). Schema version 3 adds the user-owned
+`payload_sets` table (managed via `hiena payload`) and composite flow-search indexes. The engagement name is a
+label; policy lives in `scope_revisions`.
 
 ### `credential_profiles`
 
@@ -58,6 +60,20 @@ Only profile names are stored here; the header secret (JSON `{"headers":[[name,v
 Keychain as a generic password with service `hiena` and account `<engagement_id>/<name>`. The model has no tool
 that reads this table; the service resolves a profile only while sending a credentialed `http_send` or
 `flow_replay` and audits `credential_used` with the name only.
+
+### `payload_sets`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `name` | TEXT PK | payload set name matching `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` |
+| `created_at` | INTEGER | epoch ms of last replace |
+| `items_json` | TEXT | JSON array of strings: 1-500 non-empty items, no CR/LF, max 2048 chars each |
+
+Payload sets are user-owned CLI state (`hiena payload add <name>` reads stdin JSON array or one payload per line;
+`list` returns names/counts only; `remove` deletes). The service validates bounds and audits
+`payload_set_added`/`payload_set_removed` with name and count. The model can only reference a set by name in
+`fuzz_batch`; missing names return `payload_not_found`; item contents are not stored in audit, but payloads used in
+a batch appear in that tool call's arguments inside the `fuzz_batch` tool result and flows.
 
 The standalone Durable runtime stores its tables in the same `hiena.sqlite` under the table prefix `durable`
 (e.g. `durable_conversations`, `durable_entries`, `durable_tasks`, `durable_submissions`), created by
@@ -104,14 +120,15 @@ events, and validations store the revision they ran under. Changing scope never 
 | `response_body_size` | INTEGER NULL | |
 | `response_body_truncated` | INTEGER | 0/1 |
 | `response_body_unavailable` | INTEGER | 0/1 (body evicted or not captured) |
-| `error_code` | TEXT NULL | `dns_failure`, `tls_failure`, `timeout`, `connection_refused`, `connection_reset`, `protocol_error`, `body_capture_failed` |
+| `error_code` | TEXT NULL | `dns_failure`, `tls_failure`, `timeout`, `cancelled`, `connection_refused`, `connection_reset`, `protocol_error`, `body_capture_failed` |
 | `error_message` | TEXT NULL | short sanitized message |
 | `scope_revision` | INTEGER | revision active at send time |
 | `created_at` | INTEGER | row commit time |
 
-Indexes: `(started_at DESC, id)`, `(request_host, started_at DESC)`, `(response_status)`, `(source)`,
-`(parent_flow_id)`, `(tab_id)`, `(request_method)`. Text search (`urlText`) uses a case-insensitive substring on
-`request_url` (SQLite `LIKE`/`instr`; no FTS index on headers in phase 1).
+Indexes: `(started_at DESC, id)`, `(request_host, started_at DESC)`, `(response_status, started_at DESC, id DESC)`,
+`(source, started_at DESC, id DESC)`, `(request_method, started_at DESC, id DESC)`, `(parent_flow_id)`, `(tab_id)`,
+plus the legacy single-column `(response_status)`, `(source)`, and `(request_method)`. Text search (`urlText`)
+uses a case-insensitive substring on `request_url` (SQLite `LIKE`/`instr`; no FTS index on headers in phase 1).
 
 Redirect hops from browser/proxy capture are separate flows with their own `started_at`; `parent_flow_id` links
 to the first hop when the capture source allows it. Replays set `parent_flow_id` to the replayed flow and
@@ -216,7 +233,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |

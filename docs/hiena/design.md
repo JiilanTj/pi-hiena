@@ -229,6 +229,19 @@ phase 1 as a bounded wait; audit records it).
 
 ## 7. Flow capture, HTTP client, replay, diff
 
+### Recon and bounded fuzzing (phase 4)
+
+`recon_endpoints` is a read-only tool over stored response bodies: it extracts endpoints deterministically from
+HTML/JS/JSON with bounded static scanning (no target JS execution, no new requests, no DNS) and marks each
+candidate with rule-level `inScope` for `GET`. `hiena payload add|list|remove` manages user-owned payload sets
+(CLI stdin input, bounded items, schema version 3 table `payload_sets`). `fuzz_batch` replays a stored flow once
+per selected payload (url/body template with `{{payload}}`, query parameter, or header placement) through the
+guarded HTTP client with manual redirects, preflights scope rules before sending, waits on `retryAfterMs` when
+rate-limited, honors policy concurrency, aborts in-flight requests on cancel (flows record `cancelled`), records
+every request as a `replay` flow linked to the base flow, and writes a `fuzz_batch` audit summary. It has hard
+caps (default 20/max 100 requests, default 1/max 8 concurrency) and no scope/rate overrides; users can approval-gate
+it in the Durable runtime. Code mode recipes live in [recipes.md](recipes.md).
+
 ### Flow store
 
 All captures become flows in one table with `source`:
@@ -344,7 +357,9 @@ CLI, audited with actor `user`.
 - Code mode is the intended fan-out mechanism: a QuickJS script can call `flow_search` and filter in script,
   loop `flow_replay` variants, call `flow_diff`, and return a small summary. The script has no filesystem,
   network, or timers; every tool it calls still passes through the service's scope, rate limits, and audit.
-  `finding_verify` should be preferred over hand-rolled verification loops.
+  `finding_verify` should be preferred over hand-rolled verification loops. Phase 4 adds runnable recipes in
+  [recipes.md](recipes.md) (`recon_endpoints` then probe, bounded `fuzz_batch`), executed offline by the test
+  suite against a local fixture server.
 
 ## 10. Agent runtime and orchestration
 
@@ -392,8 +407,10 @@ until the CLI + web workflow is proven; if added later it is only a window aroun
   entry; store write failure fails the tool call (no silent success).
 - Single writer for SQLite; WAL allows read tools concurrently; capture batch commits keep write latency low.
   Targets: tool dispatch overhead under 10 ms excluding network/browser/disk, flow search p95 under 50 ms at
-  100k flows with indexed filters, browser snapshot under 200 ms on ordinary pages. These are budgets to measure
-  in phase 1 benches, not guarantees.
+  100k flows with indexed filters, browser snapshot under 200 ms on ordinary pages. `npm run bench:flow-search`
+  in `packages/hiena-core` measures 100k-row flow-search p50/p95 for recent/host/status/composite/urlText/source
+  filters (composite indexes `(response_status|source|request_method, started_at DESC, id DESC)`); local runs stay
+  well under the 50 ms p95 budget. Browser snapshot budget remains to be measured with a dedicated bench.
 - Storage is never pruned automatically. Engagements are deleted by user CLI; `hiena gc` removes artifacts
   unreferenced by any flow, WebSocket message, or evidence record.
 

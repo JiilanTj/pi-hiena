@@ -83,6 +83,13 @@ export interface FlowSearchFilter {
 	urlText?: string;
 }
 
+/** Summary of one user-created payload set (items stay in the store). */
+export interface PayloadSetSummary {
+	name: string;
+	count: number;
+	createdAt: number;
+}
+
 export interface FlowMessageRecord {
 	seq: number;
 	direction: "sent" | "received";

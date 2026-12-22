@@ -37,9 +37,10 @@ Actors and inputs:
 
 The scope policy applies to every **active action** Hiena performs at the request of the model:
 
-`http_send`, `flow_replay`, `finding_verify` re-sends, `browser_open` with a URL, `browser_navigate`, and
-browser actions that cause navigation or form submission (`browser_click`, `browser_press`, `browser_type`).
-Passive recording of page subresources is observation, not an active action.
+`http_send`, `flow_replay`, `fuzz_batch` request re-sends, `finding_verify` re-sends, `browser_open` with a URL,
+`browser_navigate`, and browser actions that cause navigation or form submission (`browser_click`,
+`browser_press`, `browser_type`). Passive recording of page subresources and static endpoint extraction
+(`recon_endpoints`, no network I/O) are observation, not active actions.
 
 Requirements:
 
@@ -119,8 +120,10 @@ Engagement-level redaction patterns can extend the fixed set when a target has i
   files stay in the profile's download directory and are never auto-opened or executed. Parsing response bodies
   (JSON, text decoding, snapshots, diffs) is bounded.
 - **Bounded parsing.** Cap decompressed size, header count, header bytes, body bytes, WebSocket frames, snapshot
-  characters, diff output, and regex/scan time. Malformed content returns an error or truncated preview; it does
-  not crash the service or exhaust memory. Compression bombs hit the cap before full decompression.
+  characters, diff output, recon scan bytes and candidate counts, fuzz requests/concurrency/payload
+  sizes, and regex/scan time. Malformed content returns an error or truncated preview; it does not crash the
+  service or exhaust memory. Compression bombs hit the cap before full decompression. `recon_endpoints` is a
+  bounded static scanner of already captured bodies (no DOM engine, no target JS execution, no network I/O).
 - **Provenance in outputs.** Tool results that contain target-derived text are labeled by the tool contract
   (page snapshot, response body previews) so the model and UI can distinguish them from Hiena's own status
   messages. Labels are not enforcement.
@@ -148,8 +151,10 @@ explicit user approval. Gates are configured by the user only: `hiena approval s
 the primary enforcement. The hook reads the list at call time (so updates apply without restarting), sleeps on
 the `hiena.approval` signal when the call's tool is listed, and resumes to allow or block based on
 `{ allow: boolean }`; the signal key includes the tool name and a digest of the arguments, and the memo expires
-after 24 hours (a timed-out request is blocked). The model cannot change the approval list. Phase 1-2 (Pi
-extension) relies on scope configuration, rate limits, and CLI-only privileged actions.
+after 24 hours (a timed-out request is blocked). The model cannot change the approval list. Users can gate
+`fuzz_batch` (and any other tool) this way; `fuzz_batch` additionally requires a user-created CLI payload set and
+enforces per-request scope/rate limits with hard request/concurrency caps (D20). Phase 1-2 (Pi extension) relies
+on scope configuration, rate limits, and CLI-only privileged actions.
 
 ## Isolation and non-guarantees
 
@@ -194,7 +199,7 @@ requests, `scope_denied`, `credential_used`, `credential_added`, `credential_rem
 `closed`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`/`stopped`/`exited`/
 `handshake_failed`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`, `finding_status_changed`,
 `finding_verified`, `capture_dropped`, `gc`, `export`, `inspector_started`/`stopped`, `chrome_pair_code_created`,
-`chrome_bridge_stopped`, and `approval_policy_changed`. Full table in
+`chrome_bridge_stopped`, `approval_policy_changed`, `payload_set_added`/`removed`, and `fuzz_batch`. Full table in
 [data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules
@@ -205,7 +210,9 @@ requests, `scope_denied`, `credential_used`, `credential_added`, `credential_rem
 - Any code path that sends bytes or navigates a browser calls the scope engine first. Scope decisions are a
   typed result carrying the reason; there is no boolean helper that skips checks.
 - New tool fields cannot add: scope/engagement selection, redaction off-switches, raw-secret flags, arbitrary
-  URL fetch outside the guarded client/browser guard, or shell execution.
+  URL fetch outside the guarded client/browser guard, rate-limit overrides, or shell execution. `fuzz_batch`
+  runs only with existing user-owned payload sets, preflights scope rules for every generated URL before sending,
+  and still passes every request through `admitAction` (scope + rate/concurrency) and the guarded HTTP client.
 - Scope tests must cover, at minimum: default deny; allow/deny precedence; wildcard vs apex; ports/schemes;
   path prefixes; method defaults and explicit write methods; IDN/punycode and mixed case; trailing dots;
   IPv4/IPv6 literals and IPv4-mapped IPv6; loopback/private/link-local/metadata ranges; DNS rebinding pinning;

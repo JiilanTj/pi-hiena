@@ -248,8 +248,8 @@ user approval gates for configured high-impact tools on top of `@earendil-works/
 
 **Decision:** `apps/hiena/src/runtime.ts` opens one Durable `Harness` over the engagement's `hiena.sqlite` using
 `openNodeSqliteStorage(file, { prefix: "durable" })` and one root conversation per engagement; model catalog
-comes from `@earendil-works/pi-ai` built-in providers (`--model provider/modelId` or `HIENA_MODEL`). Hiena's 27
-tool schemas are shared from `@pi-hiena/pi/tools` and registered as a Durable extension whose executes forward to
+comes from `@earendil-works/pi-ai` built-in providers (`--model provider/modelId` or `HIENA_MODEL`). Hiena's
+tool schemas (29 as of phase 4) are shared from `@pi-hiena/pi/tools` and registered as a Durable extension whose executes forward to
 the service socket via `callServiceTool` (no policy state in the runtime). Approval gates are configured by the
 user with `hiena approval set --tool <name> ...` (or `"*"`), stored as engagement meta `approval_tools` (empty by
 default); the model cannot change this list. A `beforeTool` hook on `ToolTask` checks the list at call time and
@@ -331,3 +331,80 @@ audited (`chrome_pair_code_created`, `chrome_bridge_stopped`).
 
 **Consequences:** personal mode requires loading an unpacked extension and clicking share per tab; Chrome shows
 its debugging infobar; DevTools being open on a tab may block attach (reported as a tool/bridge error).
+
+## D19 — Phase 4 recon: deterministic static endpoint extraction with rule-level scope marking
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Phase 4 adds `recon_endpoints`: extracting endpoint candidates from already captured response bodies
+without executing target JavaScript or sending new requests, and telling the model which candidates are worth
+probing.
+
+**Decision:** Add a pure extractor in `packages/hiena-core/src/recon/extract.ts` (no DOM or JS engine
+dependencies) over stored response bodies of explicitly named flows or the most recent flows with response
+bodies. Supported inputs are HTML (URL-bearing attributes plus inline text/script strings), JavaScript (quoted
+string literals and bare absolute URLs), and JSON (recursively visited string values; malformed JSON falls back to
+text scanning). Parse work is bounded: per-body bytes (256 KiB), whole-call scan bytes (2 MiB), quoted string
+length, flow count (100 explicit ids, 50 recent flows), and candidate count; hitting a bound sets `truncated`.
+Candidates are resolved against the source flow's request URL, normalized with the existing URL normalizer
+(no fragments, http/https only, no embedded credentials), deduplicated with `sourceFlows` sorted, and returned
+sorted by URL. `inScope` is computed with the scope rule engine for `GET` (deny-wins, safe method, scheme/port/
+path rules) plus literal private-address classification; DNS is not resolved during extraction because probing
+performs the full DNS/private-address check in the service before sending. No target JS is evaluated and no
+network I/O occurs. The tool is read-only (`recon_endpoints`, `{ flowIds?, limit? }`), audited via the normal
+`tool_call` event.
+
+**Consequences:** the model gets deterministic, deduplicated endpoint candidates offline; `inScope` is a
+rule-level hint, not authorization: `http_send`/`fuzz_batch` still enforce full scope and rate limits per request.
+Static extraction misses dynamically constructed URLs; `browser_eval` remains out of scope.
+
+## D20 — Phase 4 bounded fuzzing: CLI-owned payload sets, `fuzz_batch` tool with guarded per-request scope and cancel
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Phase 4 needs a bounded intruder/fuzz capability that records every request as a flow, never leaves
+scope, respects rate/concurrency limits, and stops on cancel. Exposing arbitrary payload lists to the model is
+unnecessary when payload sets can be user-owned.
+
+**Decision:** Payload sets are created and managed by the user through the CLI (`hiena payload add <name>` reading
+a JSON string array or one payload per line from stdin, `list`, `remove`), stored in the new SQLite table
+`payload_sets` (schema version 3), validated (name pattern, non-empty items, no CR/LF, max 2048 chars each, max
+500 items, max 256 KiB input), and audited (`payload_set_added`/`payload_set_removed` with name and count only).
+The model can only reference a set by name; missing sets return `payload_not_found`. The capability is exposed as
+one tool, `fuzz_batch`: given a base flow id, a user-owned payload set name, and one placement (`url` or `body`
+template containing `{{payload}}`, `query` parameter name, or `header` name), it replays the stored request raw
+(inheriting stored headers/body like `flow_replay`) once per selected payload, capped by `limit` (default 20,
+max 100) and `concurrency` (default 1, max 8, also bounded by the scope policy's `maxConcurrent`). Every request
+goes through the service's scope check and rate limiter (`admitAction`); rate-limit responses wait on
+`retryAfterMs` with cancellation support instead of failing the batch, and URL templates are preflighted against
+the scope rules before any request is sent so an out-of-scope payload cannot cause partial sends. Each request is
+recorded as a `replay` flow linked to the base flow with `network_request` audit, network errors included;
+cancellation aborts in-flight HTTP requests (recorded with error code `cancelled`), stops scheduling, and returns
+partial results with `cancelled: true`. Redirects are manual only (no chain amplification). The batch writes a
+`fuzz_batch` audit summary (base flow, set name, selected/attempted counts, cancelled). Explicit approval
+semantics: payload sets are user-created CLI state, `fuzz_batch` runs only with an existing set, and users can gate
+it in the standalone Durable runtime with `hiena approval set --tool fuzz_batch` (or `"*"`); the tool has no scope
+or rate-limit overrides and is never allowed to mutate scope, credentials, or findings directly.
+
+**Consequences:** payload content is bounded and CLI-owned; fuzzing volume is capped by the tool limits and the
+engagement rate limits; cancellation can leave a flow with `error_code = cancelled`; code mode can orchestrate
+recon/fuzz with the same enforcement; richer intruder features (multiple positions, payload processors) remain out
+of phase 4.
+
+## D21 — Human-in-the-loop E2E acceptance is a dedicated final phase
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Some acceptance checks need a human at the machine: loading an unpacked MV3 extension in personal
+Chrome and clicking share/detach, completing real login/MFA/CAPTCHA flows, trusting the mitmproxy CA with macOS
+authentication, and running the standalone runtime against a real model provider. Automating these in the normal
+test suite is brittle and would gate development on environment and credentials.
+
+**Decision:** Defer all human-touch end-to-end checks to a dedicated final phase (Phase 7 in
+[roadmap.md](roadmap.md#phase-7-human-in-the-loop-e2e-acceptance)) with a written manual script and evidence
+checklist. Phases 1-6 ship with automated unit/integration tests and local fixture/Chrome-headless/WebSocket-test
+coverage; manual checks already noted in phase status (Phase 3 extension smoke in Chrome, `hiena run` with a real
+provider) are tracked in Phase 7 rather than blocking earlier phases.
+
+**Consequences:** automated suites stay hermetic and offline; release claims depend on Phase 7 completing the
+manual script; roadmap phases after 3 are not blocked on a human or paid provider.

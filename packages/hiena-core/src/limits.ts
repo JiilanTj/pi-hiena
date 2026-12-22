@@ -26,6 +26,21 @@ export const LIMITS = {
 	redirectMaxHops: 5,
 	auditArgsMaxChars: 8192,
 	maxHeaderPairs: 512,
+	reconBodyBytesMax: 256 * 1024,
+	reconTotalBytesMax: 2 * 1024 * 1024,
+	reconRecentFlowsMax: 50,
+	reconFlowIdsMax: 100,
+	reconCandidatesScanMax: 1000,
+	reconCandidatesDefault: 50,
+	reconCandidatesMax: 200,
+	payloadSetItemsMax: 500,
+	payloadSetItemCharsMax: 2048,
+	payloadSetInputBytesMax: 256 * 1024,
+	fuzzRequestsDefault: 20,
+	fuzzRequestsMax: 100,
+	fuzzConcurrencyDefault: 1,
+	fuzzConcurrencyMax: 8,
+	fuzzTemplateCharsMax: 4096,
 } as const;
 
 /** Clamps a caller-supplied limit to an integer in [min, max], falling back to the default. */
