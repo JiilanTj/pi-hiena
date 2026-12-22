@@ -1,3 +1,7 @@
+<p align="center">
+  <img alt="Pi Hiena logo" src="assets/hiena-logo.svg" width="112">
+</p>
+
 # Hiena
 
 Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). It gives a Pi agent a scoped
@@ -113,7 +117,7 @@ packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope,
 packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (shared schemas in src/tools.ts)
 apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, durable standalone runtime (run/chat)
 extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
-docs/hiena/                          this documentation (including recipes.md)
+docs/hiena/                          this documentation (including recipes.md and assets/hiena-logo.svg)
 ```
 
 ## Ground rules
@@ -125,6 +129,12 @@ docs/hiena/                          this documentation (including recipes.md)
 - Every finding needs evidence; `verified` needs a passing deterministic validation, not a model claim.
 - Keep the fork close to upstream Pi. Add packages and apps; touch upstream packages only when a documented
   reason requires it.
+
+## Credits and license
+
+Hiena is a fork of [Pi](https://github.com/earendil-works/pi). The root [LICENSE](../../LICENSE) is MIT,
+Copyright (c) 2026 Earendil Inc. The Pi Hiena logo ([assets/hiena-logo.svg](assets/hiena-logo.svg)) is adapted
+from Pi's logo and distributed under the same MIT license; it is Hiena fork branding, not an official Pi mark.
 
 ## Upstream baseline
 

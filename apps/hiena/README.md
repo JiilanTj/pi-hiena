@@ -9,4 +9,6 @@ starts Pi with the Hiena extension, Hiena TUI header/status, and Hiena-only tool
 user prompt's URLs/domains are offered in an editor for user-confirmed scope setup (`/hiena-scope` adds more
 later). Run `pihiena --help` for options.
 
+Logo: [docs/hiena/assets/hiena-logo.svg](../../docs/hiena/assets/hiena-logo.svg) (MIT; adapted from Pi's logo).
+
 See `docs/hiena/README.md`, `docs/hiena/roadmap.md`, and `docs/hiena/tools.md` at the repository root.

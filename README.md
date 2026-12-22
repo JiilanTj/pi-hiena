@@ -1,21 +1,28 @@
 <p align="center">
-  <a href="https://pi.dev">
-    <img alt="pi logo" src="https://pi.dev/logo-auto.svg" width="128">
+  <a href="docs/hiena/README.md">
+    <img alt="Pi Hiena logo" src="docs/hiena/assets/hiena-logo.svg" width="128">
   </a>
 </p>
 <p align="center">
-  <a href="https://discord.com/invite/3cU7Bz4UPx"><img alt="Discord" src="https://img.shields.io/badge/discord-community-5865F2?style=flat-square&logo=discord&logoColor=white" /></a>
-  <a href="https://www.npmjs.com/package/@earendil-works/pi-coding-agent"><img alt="npm" src="https://img.shields.io/npm/v/@earendil-works/pi-coding-agent?style=flat-square" /></a>
+  <a href="docs/hiena/README.md">Hiena docs</a> ·
+  <a href="docs/hiena/roadmap.md">Roadmap</a> ·
+  <a href="docs/hiena/decisions.md">Decisions</a> ·
+  <a href="https://github.com/earendil-works/pi">Upstream Pi</a>
 </p>
 
-> **Pi Hiena.** This fork adds Hiena, an agentic bug-hunting harness, on top of Pi. Design, security rules, tools,
-> and roadmap start at [docs/hiena/README.md](docs/hiena/README.md). Hiena work lives in new `@pi-hiena/*` packages
-> and apps; upstream packages stay unchanged unless a decision in
-> [docs/hiena/decisions.md](docs/hiena/decisions.md) says otherwise.
+# Pi Hiena
+
+Pi Hiena is a fork of [Pi](https://github.com/earendil-works/pi) that adds **[Hiena](docs/hiena/README.md)**, an
+agentic bug-hunting harness for authorized security testing: scoped Chrome and HTTP capture, scope-checked
+replay and diffing, evidence, deterministic finding verification, and audit.
+
+> Hiena work lives in new `@pi-hiena/*` packages and apps; upstream packages stay unchanged unless a decision in
+> [docs/hiena/decisions.md](docs/hiena/decisions.md) says otherwise. Design, security rules, tools, and roadmap
+> start at [docs/hiena/README.md](docs/hiena/README.md).
 
 > New issues and PRs from new contributors are auto-closed by default. Maintainers review auto-closed issues daily. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-# Pi
+## Upstream Pi
 
 Pi is a minimal, extensible agent harness that you can make your own.
 
@@ -203,6 +210,10 @@ I regularly publish my own `pi-mono` work sessions here:
 ## License
 
 MIT
+
+Hiena is a fork of Pi (MIT, Copyright (c) 2026 Earendil Inc.). The Pi Hiena logo in
+[`docs/hiena/assets/hiena-logo.svg`](docs/hiena/assets/hiena-logo.svg) is adapted from Pi's logo and distributed
+under the same MIT license.
 
 ### Forks and the Google AI Ultra plan sign-in
 

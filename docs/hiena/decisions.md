@@ -566,3 +566,23 @@ and detached from the old Pi installation.
 sessions and auth live under `$HIENA_HOME/agent`; legacy `~/.pi` is read only for one-way migration of missing
 target files and can be deleted safely afterwards. Direct `pi` invocations keep upstream behavior except the
 package-update check honors `PI_SKIP_VERSION_CHECK` and `APP_TITLE` honors `PI_APP_TITLE`.
+
+## D27 — Pi Hiena logo adapted from Pi's MIT-licensed mark
+
+**Status:** accepted (2026-12-23).
+
+**Context:** The fork README still hotlinked Pi's logo (`https://pi.dev/logo-auto.svg`) and used upstream Pi
+badges. The user asked to adapt the original Pi logo (`apps/p4-mac/App/AppIcon.icon/Assets/pi-logo.svg`) into a
+Hiena-specific logo for the README. The repository LICENSE is MIT (Copyright (c) 2026 Earendil Inc.) with no
+separate trademark policy file.
+
+**Decision:** Add `docs/hiena/assets/hiena-logo.svg`: a 5x5 pixel-block H based on the Pi logo's block geometry
+and three-color palette (blue, rust/coral, amber), reconfigured as a piecewise H with a transparent background.
+Use it in the root README and `docs/hiena/README.md`; replace the remote Pi logo and upstream badges in the root
+README header with Hiena logo/docs links and an upstream Pi link; keep the upstream package READMEs untouched.
+Keep the root MIT `LICENSE` and add explicit attribution in the READMEs and here: the logo is adapted from Pi's
+logo under MIT, Copyright (c) 2026 Earendil Inc., and is Hiena fork branding rather than an official Pi mark.
+The launcher/TUI branding (D26) remains unchanged.
+
+**Consequences:** the fork README no longer depends on pi.dev's logo asset; the adapted logo stays traceable to
+the MIT-licensed Pi mark with attribution; anyone redistributing the asset must retain the MIT notice.
