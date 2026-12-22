@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 import {
 	callServiceTool,
 	createEngagement,
+	HienaService,
 	openActiveEngagement,
 	recordExchange,
 	resolveHienaPaths,
+	startServiceServer,
 } from "@pi-hiena/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CliIo, runCli } from "../src/cli.ts";
@@ -188,6 +190,52 @@ describe("hiena CLI", () => {
 		const bad = captureIo();
 		expect(await runCli(["nope"], bad.io)).toBe(1);
 		expect(bad.stderr()).toContain("Error [invalid_arguments]");
+	});
+
+	it("routes gc and proxy status through the running service", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-cli-gc-"));
+		tempDirs.push(dir);
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "gc-test");
+		const engagement = openActiveEngagement(paths);
+		let orphanHash = "";
+		try {
+			const stored = await engagement.artifacts.store(Buffer.from("orphan"), "text/plain");
+			engagement.store.recordArtifact(stored.hash, stored.size, "text/plain");
+			orphanHash = stored.hash;
+		} finally {
+			engagement.close();
+		}
+		const service = new HienaService({ paths, mitmdumpPath: "/nonexistent/mitmdump" });
+		const server = await startServiceServer(service, paths);
+		try {
+			const proxyStatus = captureIo();
+			expect(await runCli(["proxy", "status"], proxyStatus.io)).toBe(0);
+			expect(JSON.parse(proxyStatus.stdout())).toMatchObject({
+				available: false,
+				running: false,
+				capturedFlows: 0,
+				droppedFlows: 0,
+				ca: { trusted: false },
+			});
+			const proxyStop = captureIo();
+			expect(await runCli(["proxy", "stop"], proxyStop.io)).toBe(0);
+			expect(JSON.parse(proxyStop.stdout())).toEqual({ stopped: false });
+
+			const gc = captureIo();
+			expect(await runCli(["gc"], gc.io)).toBe(0);
+			expect(JSON.parse(gc.stdout())).toEqual({ removedArtifacts: 1, removedBytes: 6 });
+			const check = openActiveEngagement(paths);
+			try {
+				expect(check.store.artifactExists(orphanHash)).toBe(false);
+			} finally {
+				check.close();
+			}
+		} finally {
+			await server.close();
+		}
 	});
 
 	it("runs the service command in the foreground and answers socket tool calls", async () => {

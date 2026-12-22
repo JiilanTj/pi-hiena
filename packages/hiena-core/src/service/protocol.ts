@@ -29,7 +29,7 @@ export type ClientFrame =
 			toolCallId?: string;
 	  }
 	| { kind: "cancel"; targetId: string }
-	| { kind: "control"; id: string; action: string };
+	| { kind: "control"; id: string; action: string; args?: unknown };
 
 export type ServerFrame =
 	| { kind: "result"; id: string; ok: true; content: ToolContent[]; details: JsonValue }
@@ -42,7 +42,19 @@ export function formatToolError(code: string, message: string): string {
 	return `Error [${code}]: ${message}`;
 }
 
-export const CONTROL_ACTIONS = ["resume_user_wait", "browser_start", "browser_status", "browser_stop"] as const;
+export const CONTROL_ACTIONS = [
+	"resume_user_wait",
+	"browser_start",
+	"browser_status",
+	"browser_stop",
+	"proxy_start",
+	"proxy_stop",
+	"proxy_status",
+	"proxy_ensure_ca",
+	"proxy_trust_ca",
+	"proxy_untrust_ca",
+	"gc",
+] as const;
 export type ControlAction = (typeof CONTROL_ACTIONS)[number];
 
 /** Validates a client frame at the wire boundary. */
@@ -65,7 +77,12 @@ export function parseClientFrame(value: unknown): ClientFrame | null {
 	}
 	if (value.kind === "control") {
 		if (typeof value.id !== "string" || typeof value.action !== "string") return null;
-		return { kind: "control", id: value.id, action: value.action };
+		return {
+			kind: "control",
+			id: value.id,
+			action: value.action,
+			...(value.args === undefined ? {} : { args: value.args }),
+		};
 	}
 	return null;
 }

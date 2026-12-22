@@ -198,7 +198,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `proxy_started`, `capture_dropped` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |

@@ -23,6 +23,16 @@ export interface BrowserCapturedFlow {
 /** Records a captured flow and resolves with its flow id. */
 export type CaptureSink = (capture: BrowserCapturedFlow) => Promise<string>;
 
+/** A captured browser WebSocket message before the service stores it. */
+export interface BrowserWsMessage {
+	direction: "sent" | "received";
+	atMs: number;
+	opcode: "text" | "binary";
+	payload: Buffer;
+	size: number;
+	truncated: boolean;
+}
+
 export interface BrowserControllerOptions {
 	profileDir: string;
 	executablePath?: string;
@@ -30,6 +40,9 @@ export interface BrowserControllerOptions {
 	headless?: boolean;
 	checkNavigation: (rawUrl: string, method: string) => Promise<ScopeCheck>;
 	onFlow?: CaptureSink;
+	subresourcePolicy?: () => "observe" | "block_outside";
+	onSubresourceBlocked?: (url: string, message: string) => void;
+	onFlowMessage?: (flowId: string, message: BrowserWsMessage) => Promise<void>;
 }
 
 export interface TabInfo {
@@ -102,6 +115,14 @@ interface PageEventWaiter {
 	resolve: () => void;
 }
 
+interface PendingWs {
+	requestId: string;
+	url: string;
+	method: string;
+	startedAt: number;
+	headers: HeaderPair[];
+}
+
 interface TabState {
 	tabId: string;
 	targetId: string;
@@ -120,6 +141,9 @@ interface TabState {
 	lastNetworkActivity: number;
 	pageEventWaiters: Set<PageEventWaiter>;
 	userWaiters: Set<() => void>;
+	wsPending: Map<string, PendingWs>;
+	wsFlows: Map<string, Promise<string | null>>;
+	wsQueuedMessages: Map<string, BrowserWsMessage[]>;
 }
 
 interface RecentFlow {
@@ -237,7 +261,9 @@ export class BrowserController {
 			"--no-first-run",
 			"--no-default-browser-check",
 			...(this.options.headless === true ? ["--headless=new", "--disable-gpu"] : []),
-			...(this.options.proxyServer === undefined ? [] : [`--proxy-server=${this.options.proxyServer}`]),
+			...(this.options.proxyServer === undefined
+				? []
+				: [`--proxy-server=${this.options.proxyServer}`, "--proxy-bypass-list=<-loopback>"]),
 			"about:blank",
 		];
 		const cdp = CdpConnection.spawn(executable, args);
@@ -300,6 +326,9 @@ export class BrowserController {
 			lastNetworkActivity: Date.now(),
 			pageEventWaiters: new Set(),
 			userWaiters: new Set(),
+			wsPending: new Map(),
+			wsFlows: new Map(),
+			wsQueuedMessages: new Map(),
 		};
 		this.tabs.set(tab.tabId, tab);
 		this.tabsBySession.set(sessionId, tab);
@@ -310,11 +339,7 @@ export class BrowserController {
 				cdp.send("Network.enable", {}, sessionId),
 				cdp.send("Runtime.enable", {}, sessionId),
 				cdp.send("Log.enable", {}, sessionId),
-				cdp.send(
-					"Fetch.enable",
-					{ patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] },
-					sessionId,
-				),
+				cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, sessionId),
 			]);
 		} catch (error) {
 			this.removeTab(tab.tabId);
@@ -1024,6 +1049,24 @@ export class BrowserController {
 			case "Network.loadingFailed":
 				this.onLoadingFailed(tab, params);
 				break;
+			case "Network.webSocketCreated":
+				this.onWebSocketCreated(tab, params);
+				break;
+			case "Network.webSocketWillSendHandshakeRequest":
+				this.onWebSocketHandshakeRequest(tab, params);
+				break;
+			case "Network.webSocketHandshakeResponseReceived":
+				this.onWebSocketHandshakeResponse(tab, params);
+				break;
+			case "Network.webSocketFrameSent":
+				this.onWebSocketFrame(tab, params, "sent");
+				break;
+			case "Network.webSocketFrameReceived":
+				this.onWebSocketFrame(tab, params, "received");
+				break;
+			case "Network.webSocketClosed":
+				tab.wsPending.delete(typeof params.requestId === "string" ? params.requestId : "");
+				break;
 			case "Page.frameNavigated":
 				this.onFrameNavigated(tab, params);
 				break;
@@ -1189,12 +1232,129 @@ export class BrowserController {
 		this.finalizePending(tab, pending, null, { code: errorCode, message: errorText });
 	}
 
+	private onWebSocketCreated(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const rawUrl = typeof params.url === "string" ? params.url : null;
+		if (requestId === null || rawUrl === null) return;
+		const url = httpEquivalentWebSocketUrl(rawUrl);
+		if (url === null) return;
+		tab.wsPending.set(requestId, {
+			requestId,
+			url,
+			method: "GET",
+			startedAt: Date.now(),
+			headers: [],
+		});
+		tab.lastNetworkActivity = Date.now();
+	}
+
+	private onWebSocketHandshakeRequest(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const request = isRecord(params.request) ? params.request : null;
+		if (requestId === null || request === null) return;
+		const existing = tab.wsPending.get(requestId);
+		const rawUrl = typeof request.url === "string" ? request.url : null;
+		const url = rawUrl === null ? existing?.url : (httpEquivalentWebSocketUrl(rawUrl) ?? existing?.url);
+		if (url === undefined) return;
+		tab.wsPending.set(requestId, {
+			requestId,
+			url,
+			method: typeof request.method === "string" ? request.method.toUpperCase() : "GET",
+			startedAt: existing?.startedAt ?? Date.now(),
+			headers: headerPairsFromObject(request.headers),
+		});
+	}
+
+	private onWebSocketHandshakeResponse(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const response = isRecord(params.response) ? params.response : null;
+		if (requestId === null || response === null) return;
+		const ws = tab.wsPending.get(requestId);
+		tab.wsPending.delete(requestId);
+		if (ws === undefined) return;
+		const responseHeaders = headerPairsFromObject(response.headers);
+		const status = numberOrNull(response.status) ?? 101;
+		const pending: PendingRequest = {
+			requestId,
+			startedAt: ws.startedAt,
+			method: ws.method,
+			url: ws.url,
+			headers: ws.headers,
+			body: null,
+			extraRequestHeaders: null,
+			responseStatus: status,
+			responseHeaders,
+			responseExtraHeaders: null,
+			responseMime: null,
+			responseHttpVersion: null,
+		};
+		const flowPromise = this.finalizePending(
+			tab,
+			pending,
+			{ status, httpVersion: null, mime: null, headers: responseHeaders, bodyUnavailable: false },
+			null,
+		);
+		tab.wsFlows.set(requestId, flowPromise);
+		if (tab.wsFlows.size > 200) {
+			const oldest = tab.wsFlows.keys().next().value;
+			if (oldest !== undefined) tab.wsFlows.delete(oldest);
+		}
+		const queued = tab.wsQueuedMessages.get(requestId);
+		if (queued !== undefined) {
+			tab.wsQueuedMessages.delete(requestId);
+			for (const message of queued) this.enqueueWsMessage(flowPromise, message);
+		}
+	}
+
+	private onWebSocketFrame(tab: TabState, params: Record<string, unknown>, direction: "sent" | "received"): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const response = isRecord(params.response) ? params.response : null;
+		if (requestId === null || response === null) return;
+		const opcodeNumber = numberOrNull(response.opcode);
+		const opcode: "text" | "binary" = opcodeNumber === 1 ? "text" : "binary";
+		const payloadData = typeof response.payloadData === "string" ? response.payloadData : "";
+		const payload = opcode === "text" ? Buffer.from(payloadData, "utf8") : Buffer.from(payloadData, "base64");
+		const truncated = payload.length > LIMITS.captureBodyCdpMax;
+		const retained = truncated ? payload.subarray(0, LIMITS.captureBodyCdpMax) : payload;
+		const message: BrowserWsMessage = {
+			direction,
+			atMs: Date.now(),
+			opcode,
+			payload: retained,
+			size: payload.length,
+			truncated,
+		};
+		tab.lastNetworkActivity = Date.now();
+		const flowPromise = tab.wsFlows.get(requestId);
+		if (flowPromise === undefined) {
+			const queue = tab.wsQueuedMessages.get(requestId) ?? [];
+			queue.push(message);
+			if (queue.length > 1000) queue.shift();
+			tab.wsQueuedMessages.set(requestId, queue);
+			return;
+		}
+		this.enqueueWsMessage(flowPromise, message);
+	}
+
+	private enqueueWsMessage(flowPromise: Promise<string | null>, message: BrowserWsMessage): void {
+		const sink = this.options.onFlowMessage;
+		if (sink === undefined) return;
+		this.captureChain = this.captureChain
+			.then(async () => {
+				const flowId = await flowPromise;
+				if (flowId !== null) await sink(flowId, message);
+			})
+			.catch(() => {
+				// Capture failures are audited elsewhere; never break the CDP pipe.
+			});
+	}
+
 	private finalizePending(
 		tab: TabState,
 		pending: PendingRequest,
 		response: ExchangeResponseInput | null,
 		error: { code: string; message: string } | null,
-	): void {
+	): Promise<string | null> {
 		const requestHeaders = mergeHeaders(pending.headers, pending.extraRequestHeaders ?? []);
 		const capture: BrowserCapturedFlow = {
 			tabId: tab.tabId,
@@ -1213,9 +1373,9 @@ export class BrowserController {
 			error,
 		};
 		const sink = this.options.onFlow;
-		if (sink === undefined) return;
-		this.captureChain = this.captureChain
-			.then(async () => {
+		if (sink === undefined) return Promise.resolve(null);
+		const run = this.captureChain
+			.then(async (): Promise<string | null> => {
 				const flowId = await sink(capture);
 				this.recentFlows.push({
 					flowId,
@@ -1235,10 +1395,11 @@ export class BrowserController {
 						waiter.resolve(flowId);
 					}
 				}
+				return flowId;
 			})
-			.catch(() => {
-				// Capture failures should not crash the browser controller; the service audits them elsewhere.
-			});
+			.catch((): string | null => null);
+		this.captureChain = run.then(() => undefined);
+		return run;
 	}
 
 	private onFrameNavigated(tab: TabState, params: Record<string, unknown>): void {
@@ -1316,6 +1477,14 @@ export class BrowserController {
 		if (requestId === null || request === null) return;
 		const url = typeof request.url === "string" ? request.url : "";
 		const method = typeof request.method === "string" ? request.method.toUpperCase() : "GET";
+		const resourceType = typeof params.resourceType === "string" ? params.resourceType : "Other";
+		const isDocument = resourceType === "Document";
+		const cdp = this.cdp;
+		if (cdp === null || this.closed) return;
+		if (!isDocument && (this.options.subresourcePolicy?.() ?? "observe") !== "block_outside") {
+			await cdp.send("Fetch.continueRequest", { requestId }, tab.sessionId).catch(() => undefined);
+			return;
+		}
 		const networkId = typeof params.networkId === "string" ? params.networkId : requestId;
 		let allowed = false;
 		let denied: { reason: ScopeDenyReason; message: string } | null = null;
@@ -1331,8 +1500,6 @@ export class BrowserController {
 		} catch (error) {
 			denied = { reason: "not_in_scope", message: error instanceof Error ? error.message : String(error) };
 		}
-		const cdp = this.cdp;
-		if (cdp === null || this.closed) return;
 		if (allowed) {
 			await cdp.send("Fetch.continueRequest", { requestId }, tab.sessionId).catch(() => undefined);
 			return;
@@ -1342,7 +1509,8 @@ export class BrowserController {
 		tab.pending.delete(requestId);
 		tab.pending.delete(networkId);
 		const info = denied ?? { reason: "not_in_scope" as ScopeDenyReason, message: "Navigation blocked by scope" };
-		this.recordBlocked(tab, url, info.reason, info.message);
+		if (isDocument) this.recordBlocked(tab, url, info.reason, info.message);
+		else this.options.onSubresourceBlocked?.(url, info.message);
 		await cdp
 			.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, tab.sessionId)
 			.catch(() => undefined);
@@ -1405,6 +1573,20 @@ function mergeHeaders(base: HeaderPair[], extra: HeaderPair[]): HeaderPair[] {
 
 function isHttpUrl(raw: string): boolean {
 	return raw.startsWith("http://") || raw.startsWith("https://");
+}
+
+function httpEquivalentWebSocketUrl(raw: string): string | null {
+	if (isHttpUrl(raw)) return normalizeUrlForMatch(raw);
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol === "ws:") parsed.protocol = "http:";
+	else if (parsed.protocol === "wss:") parsed.protocol = "https:";
+	else return null;
+	return parsed.toString();
 }
 
 function normalizeUrlForMatch(raw: string): string {

@@ -271,6 +271,25 @@ const TOOLS: HienaToolSpec[] = [
 		}),
 	},
 	{
+		name: "flow_messages",
+		label: "Flow Messages",
+		description:
+			"List captured WebSocket messages for a flow with bounded text/hex previews and explicit truncation flags.",
+		parameters: Type.Object({
+			flowId: Type.String(),
+			afterSeq: Type.Optional(Type.Integer()),
+			limit: Type.Optional(Type.Integer()),
+			previewBytes: Type.Optional(Type.Integer()),
+		}),
+	},
+	{
+		name: "proxy_status",
+		label: "Proxy Status",
+		description:
+			"Read-only proxy status: mitmdump availability, running state, listen address, captured/dropped counts, CA trust.",
+		parameters: Type.Object({}),
+	},
+	{
 		name: "evidence_save",
 		label: "Evidence Save",
 		description: "Create immutable evidence referencing existing flows and/or artifacts.",

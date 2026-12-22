@@ -43,6 +43,12 @@ Commands:
   service                           Run the Hiena service in the foreground
   browser <start|status|stop|resume>
                                     Control the engagement browser through the running service
+  proxy start [--port <n>]          Start mitmdump bound to 127.0.0.1 and capture proxy traffic
+  proxy stop                        Stop the proxy
+  proxy status                      Show proxy availability, capture/drop counts, and CA status
+  proxy trust-ca                    Show the CA fingerprint and trust it in the macOS user trust store
+  proxy untrust-ca                  Remove the CA from the macOS user trust store
+  gc                                Remove unreferenced artifacts
   flow list [filters]               List captured flows
   flow show <flowId>                Show one flow (redacted)
   evidence list [filters]           List evidence records
@@ -105,6 +111,10 @@ async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<n
 			return await cmdService(io, paths);
 		case "browser":
 			return await cmdBrowser(rest, io, paths);
+		case "proxy":
+			return await cmdProxy(rest, io, paths);
+		case "gc":
+			return await cmdGc(io, paths);
 		case "flow":
 			return await cmdFlow(rest, io, paths);
 		case "evidence":
@@ -346,6 +356,69 @@ async function cmdBrowser(args: string[], io: CliIo, paths: HienaPaths): Promise
 	if (action === null) throw new HienaError("invalid_arguments", "Usage: hiena browser <start|status|stop|resume>");
 	const result = await controlService(action, { paths });
 	writeJson(io, result);
+	return 0;
+}
+
+async function cmdProxy(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "status") {
+		writeJson(io, await controlService("proxy_status", { paths }));
+		return 0;
+	}
+	if (sub === "start") {
+		const parsed = parseFlags(rest);
+		for (const key of Object.keys(parsed.flags)) {
+			if (key !== "port") throw new HienaError("invalid_arguments", `Unknown option for proxy start: --${key}`);
+		}
+		if (parsed.positionals.length > 0)
+			throw new HienaError("invalid_arguments", "Unexpected positional arguments for proxy start");
+		const portRaw = singleFlag(parsed, "port");
+		let port: number | undefined;
+		if (portRaw !== undefined) {
+			port = Number(portRaw);
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				throw new HienaError("invalid_arguments", `Invalid port: ${portRaw}`);
+			}
+		}
+		writeJson(
+			io,
+			await controlService("proxy_start", {
+				paths,
+				args: port === undefined ? {} : { port },
+				timeoutMs: 30_000,
+			}),
+		);
+		return 0;
+	}
+	if (sub === "stop") {
+		writeJson(io, await controlService("proxy_stop", { paths, timeoutMs: 30_000 }));
+		return 0;
+	}
+	if (sub === "trust-ca" || sub === "untrust-ca") {
+		const action = sub === "trust-ca" ? "proxy_trust_ca" : "proxy_untrust_ca";
+		if (sub === "trust-ca") {
+			let status = (await controlService("proxy_status", { paths })) as {
+				ca?: { fingerprint?: string | null; certPath?: string | null };
+			};
+			if (status.ca?.fingerprint === null || status.ca?.fingerprint === undefined) {
+				status = (await controlService("proxy_ensure_ca", { paths, timeoutMs: 30_000 })) as typeof status;
+			}
+			const fingerprint = status.ca?.fingerprint;
+			const certPath = status.ca?.certPath;
+			if (fingerprint === null || fingerprint === undefined) {
+				throw new HienaError("proxy_unavailable", "Proxy CA certificate is not available");
+			}
+			io.stdout(`CA fingerprint (SHA-256): ${fingerprint}\n`);
+			if (certPath !== null && certPath !== undefined) io.stdout(`CA certificate: ${certPath}\n`);
+		}
+		writeJson(io, await controlService(action, { paths, timeoutMs: 120_000 }));
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena proxy <start|stop|status|trust-ca|untrust-ca>");
+}
+
+async function cmdGc(io: CliIo, paths: HienaPaths): Promise<number> {
+	writeJson(io, await controlService("gc", { paths, timeoutMs: 120_000 }));
 	return 0;
 }
 

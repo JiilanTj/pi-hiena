@@ -1,11 +1,19 @@
 // Hiena service: engagement lifecycle, scope/rate admission, browser lifetime, audit, and tool dispatch.
 
 import { join } from "node:path";
-import { type BrowserCapturedFlow, BrowserController } from "../browser/controller.ts";
+import { fileURLToPath } from "node:url";
+import { type BrowserCapturedFlow, BrowserController, type BrowserWsMessage } from "../browser/controller.ts";
 import { type Engagement, getActiveEngagementId, openEngagement } from "../engagement.ts";
 import { HienaError, toHienaError } from "../errors.ts";
 import { LIMITS } from "../limits.ts";
 import { type HienaPaths, resolveHienaPaths } from "../paths.ts";
+import { ensureCaFiles, findMitmdump, readCaInfo, type SecurityRunner, trustCa, untrustCa } from "../proxy/ca.ts";
+import {
+	type ProxyFlowEnvelopeInput,
+	ProxyManager,
+	type ProxyManagerStatus,
+	type ProxyWsMessageInput,
+} from "../proxy/proxy-manager.ts";
 import { checkScopeUrl, type ResolveHost, type ScopeCheck } from "../scope/check.ts";
 import type { NormalizedUrl } from "../scope/policy.ts";
 import { RateLimiter } from "../scope/rate-limit.ts";
@@ -22,6 +30,8 @@ export interface HienaServiceOptions {
 	chromeExecutable?: string;
 	headless?: boolean;
 	proxyServer?: string;
+	mitmdumpPath?: string;
+	securityRunner?: SecurityRunner;
 }
 
 /** Context for one tool call. */
@@ -59,6 +69,7 @@ export class HienaService {
 	private readonly options: HienaServiceOptions;
 	private engagementCache: Engagement | null = null;
 	private browserController: BrowserController | null = null;
+	private proxyManager: ProxyManager | null = null;
 	private limiter: RateLimiter | null = null;
 	private limiterLimitsKey = "";
 
@@ -101,6 +112,9 @@ export class HienaService {
 		const browser = this.browserController;
 		this.browserController = null;
 		if (browser !== null) await browser.close().catch(() => undefined);
+		const proxy = this.proxyManager;
+		this.proxyManager = null;
+		if (proxy !== null) await proxy.close().catch(() => undefined);
 		const engagement = this.engagementCache;
 		this.engagementCache = null;
 		this.limiter = null;
@@ -121,11 +135,12 @@ export class HienaService {
 		const profileId = scope.policy.browser.profileId;
 		const profileDir = join(this.paths.profilesDir, profileId);
 		const capturedEngagement = engagement;
+		const proxyServer = this.options.proxyServer ?? this.proxyManager?.proxyUrl ?? undefined;
 		const browser = await BrowserController.launch({
 			profileDir,
 			...(this.options.chromeExecutable === undefined ? {} : { executablePath: this.options.chromeExecutable }),
 			headless: this.options.headless ?? process.env.HIENA_CHROME_HEADLESS === "1",
-			...(this.options.proxyServer === undefined ? {} : { proxyServer: this.options.proxyServer }),
+			...(proxyServer === undefined ? {} : { proxyServer }),
 			checkNavigation: async (rawUrl, method) => {
 				if (this.engagementCache !== capturedEngagement) {
 					return { kind: "denied", reason: "not_in_scope", message: "Engagement changed", url: rawUrl };
@@ -133,13 +148,195 @@ export class HienaService {
 				const policy = capturedEngagement.currentScope().policy;
 				return await checkScopeUrl(policy, rawUrl, method, { resolveHost: this.options.resolveHost });
 			},
+			subresourcePolicy: () => capturedEngagement.currentScope().policy.browser.subresourcePolicy,
+			onSubresourceBlocked: (url, message) => {
+				try {
+					capturedEngagement.store.appendAudit({
+						at: Date.now(),
+						actor: "agent",
+						action: "browser_subresource_blocked",
+						decision: "denied",
+						errorCode: "scope_denied",
+						scopeRevision: capturedEngagement.currentScope().revision,
+						detail: { url, message },
+					});
+				} catch {
+					// audit failure must not break the CDP guard
+				}
+			},
 			onFlow: async (capture) => await this.recordBrowserFlow(capturedEngagement, capture),
+			onFlowMessage: async (flowId, message) =>
+				await this.recordBrowserWsMessage(capturedEngagement, flowId, message),
 		});
 		browser.onClose(() => {
 			if (this.browserController === browser) this.browserController = null;
 		});
 		this.browserController = browser;
 		return browser;
+	}
+
+	/** Returns the current proxy manager snapshot (creating the manager object lazily). */
+	proxyStatus(): ProxyManagerStatus {
+		const engagement = this.engagement();
+		return this.proxyManagerFor(engagement).status();
+	}
+
+	/** Removes unreferenced artifacts and their rows from the active engagement. */
+	async gc(): Promise<{ removedArtifacts: number; removedBytes: number }> {
+		const engagement = this.engagement();
+		const rows = engagement.store.listUnreferencedArtifacts();
+		let removedArtifacts = 0;
+		let removedBytes = 0;
+		for (const row of rows) {
+			await engagement.artifacts.remove(row.hash);
+			engagement.store.deleteArtifactRow(row.hash);
+			removedArtifacts += 1;
+			removedBytes += row.size;
+		}
+		return { removedArtifacts, removedBytes };
+	}
+
+	private proxyManagerFor(engagement: Engagement): ProxyManager {
+		if (this.proxyManager !== null && this.engagementCache === engagement) return this.proxyManager;
+		const addonPath = fileURLToPath(new URL("../../sidecars/mitmproxy/addon.py", import.meta.url));
+		const manager = new ProxyManager({
+			paths: this.paths,
+			engagementId: engagement.id,
+			addonPath,
+			confdir: this.paths.proxyConfDir,
+			...(this.options.mitmdumpPath === undefined ? {} : { mitmdumpPath: this.options.mitmdumpPath }),
+			bindings: {
+				recordFlow: async (flow) => await this.recordProxyFlow(engagement, flow),
+				recordWsMessage: async (flowId, message) => await this.recordProxyWsMessage(engagement, flowId, message),
+				capturedFlowCount: () => engagement.store.countFlowsBySource("proxy"),
+				onCaptureDropped: (delta, reason) => {
+					try {
+						engagement.store.appendAudit({
+							at: Date.now(),
+							actor: "system",
+							action: "capture_dropped",
+							decision: "dropped",
+							scopeRevision: engagement.currentScope().revision,
+							detail: { source: "proxy", count: delta, reason },
+						});
+					} catch {
+						// an engagement switch may have closed the store
+					}
+				},
+				onLifecycle: (event, detail) => {
+					try {
+						engagement.store.appendAudit({
+							at: Date.now(),
+							actor: "system",
+							action: event === "exited" ? "proxy_exited" : "proxy_handshake_failed",
+							decision: "error",
+							scopeRevision: engagement.currentScope().revision,
+							detail,
+						});
+					} catch {
+						// an engagement switch may have closed the store
+					}
+				},
+			},
+		});
+		this.proxyManager = manager;
+		return manager;
+	}
+
+	private async recordProxyFlow(engagement: Engagement, flow: ProxyFlowEnvelopeInput): Promise<string> {
+		const scope = engagement.currentScope();
+		const requestBody = flow.request.bodyBase64 === null ? null : Buffer.from(flow.request.bodyBase64, "base64");
+		const responseBody = flow.response?.bodyBase64 == null ? null : Buffer.from(flow.response.bodyBase64, "base64");
+		const recorded = await recordExchange(
+			engagement.store,
+			engagement.artifacts,
+			{
+				source: "proxy",
+				startedAt: flow.startedAt,
+				durationMs: flow.durationMs,
+				scopeRevision: scope.revision,
+				request: {
+					method: flow.request.method,
+					url: flow.request.url,
+					httpVersion: flow.request.httpVersion,
+					headers: flow.request.headers,
+					body: requestBody,
+					...(flow.request.bodySize === null ? {} : { bodySize: flow.request.bodySize }),
+					bodyTruncated: flow.request.bodyTruncated,
+				},
+				response:
+					flow.response === null
+						? null
+						: {
+								status: flow.response.status,
+								httpVersion: flow.response.httpVersion,
+								mime: flow.response.mime,
+								headers: flow.response.headers,
+								body: responseBody,
+								...(flow.response.bodySize === null ? {} : { bodySize: flow.response.bodySize }),
+								bodyTruncated: flow.response.bodyTruncated,
+							},
+				error: flow.error,
+			},
+			LIMITS.captureBodyHttpMax,
+		);
+		return recorded.id;
+	}
+
+	private async recordProxyWsMessage(
+		engagement: Engagement,
+		flowId: string,
+		message: ProxyWsMessageInput,
+	): Promise<void> {
+		const bytes = message.bodyBase64 === null ? null : Buffer.from(message.bodyBase64, "base64");
+		const truncated = message.truncated || (bytes !== null && bytes.length > LIMITS.captureBodyHttpMax);
+		const retained =
+			bytes === null
+				? null
+				: bytes.length > LIMITS.captureBodyHttpMax
+					? bytes.subarray(0, LIMITS.captureBodyHttpMax)
+					: bytes;
+		let payloadHash: string | null = null;
+		if (retained !== null && retained.length > 0) {
+			const mime = message.opcode === "text" ? "text/plain" : "application/octet-stream";
+			const stored = await engagement.artifacts.store(retained, mime);
+			engagement.store.recordArtifact(stored.hash, stored.size, mime);
+			payloadHash = stored.hash;
+		}
+		engagement.store.insertFlowMessage({
+			flowId,
+			direction: message.direction,
+			atMs: message.atMs,
+			opcode: message.opcode,
+			size: message.size,
+			payloadHash,
+			payloadTruncated: truncated || message.truncated,
+		});
+	}
+
+	private async recordBrowserWsMessage(
+		engagement: Engagement,
+		flowId: string,
+		message: BrowserWsMessage,
+	): Promise<void> {
+		const truncated = message.truncated || message.payload.length > LIMITS.captureBodyCdpMax;
+		const retained = truncated ? message.payload.subarray(0, LIMITS.captureBodyCdpMax) : message.payload;
+		let payloadHash: string | null = null;
+		if (retained.length > 0) {
+			const mime = message.opcode === "text" ? "text/plain" : "application/octet-stream";
+			const stored = await engagement.artifacts.store(retained, mime);
+			engagement.store.recordArtifact(stored.hash, stored.size, mime);
+			payloadHash = stored.hash;
+		}
+		engagement.store.insertFlowMessage({
+			flowId,
+			direction: message.direction,
+			atMs: message.atMs,
+			opcode: message.opcode,
+			size: message.size,
+			payloadHash,
+			payloadTruncated: truncated,
+		});
 	}
 
 	/** Returns the current browser controller without launching one. */
@@ -310,7 +507,7 @@ export class HienaService {
 	}
 
 	/** Runs a control action (CLI user actions). */
-	async handleControl(action: string): Promise<JsonValue> {
+	async handleControl(action: string, args?: unknown): Promise<JsonValue> {
 		if (action === "resume_user_wait") {
 			await this.refreshEngagement();
 			const resumed = this.peekBrowser()?.resumeUserWait() ?? 0;
@@ -337,13 +534,112 @@ export class HienaService {
 			this.audit("user", "browser_stopped", { decision: "ok", detail: { wasRunning } });
 			return { stopped: wasRunning };
 		}
+		if (action === "proxy_start") {
+			const engagement = await this.refreshEngagement();
+			const port = controlProxyPort(args);
+			const manager = this.proxyManagerFor(engagement);
+			const status = await manager.start(port);
+			this.audit("user", "proxy_started", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { port: status.port, address: status.address },
+			});
+			return controlJson(status);
+		}
+		if (action === "proxy_stop") {
+			const engagement = await this.refreshEngagement();
+			const manager = this.proxyManager;
+			const stopped = manager === null ? false : await manager.stop();
+			this.audit("user", "proxy_stopped", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { stopped },
+			});
+			return { stopped };
+		}
+		if (action === "proxy_status") {
+			await this.refreshEngagement();
+			return controlJson(this.proxyStatus());
+		}
+		if (action === "proxy_ensure_ca") {
+			await this.refreshEngagement();
+			const executable = this.mitmdumpExecutable();
+			await ensureCaFiles(this.paths.proxyConfDir, executable);
+			return controlJson(this.proxyStatus());
+		}
+		if (action === "proxy_trust_ca") {
+			const engagement = await this.refreshEngagement();
+			const executable = this.mitmdumpExecutable();
+			await ensureCaFiles(this.paths.proxyConfDir, executable);
+			const info = trustCa(this.paths.proxyConfDir, this.options.securityRunner);
+			this.audit("user", "ca_trusted", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { fingerprint: info.fingerprint256 },
+			});
+			return { trusted: info.trusted, fingerprint: info.fingerprint256, certPath: info.certPath };
+		}
+		if (action === "proxy_untrust_ca") {
+			const engagement = await this.refreshEngagement();
+			const before = readCaInfo(this.paths.proxyConfDir);
+			if (before === null) return { trusted: false, removed: false };
+			const after = untrustCa(this.paths.proxyConfDir, this.options.securityRunner);
+			this.audit("user", "ca_untrusted", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { fingerprint: before.fingerprint256, removed: before.trusted },
+			});
+			return { trusted: after?.trusted ?? false, removed: before.trusted };
+		}
+		if (action === "gc") {
+			const engagement = await this.refreshEngagement();
+			const result = await this.gc();
+			this.audit("user", "gc", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { ...result },
+			});
+			return { ...result };
+		}
 		throw new HienaError("not_supported", `Unknown control action: ${action}`);
+	}
+
+	private mitmdumpExecutable(): string {
+		const executable = this.options.mitmdumpPath ?? findMitmdump();
+		if (executable === null) {
+			throw new HienaError(
+				"proxy_unavailable",
+				"mitmdump not found. Install mitmproxy (Homebrew, pipx, or a venv) or set HIENA_MITMDUMP_PATH.",
+			);
+		}
+		return executable;
 	}
 
 	/** Closes browser and engagement resources. */
 	async close(): Promise<void> {
 		await this.releaseResources();
 	}
+}
+
+function controlProxyPort(args: unknown): number | undefined {
+	if (args === undefined || args === null) return undefined;
+	if (typeof args !== "object" || Array.isArray(args)) {
+		throw new HienaError("invalid_arguments", "Control arguments must be an object");
+	}
+	const record = args as Record<string, unknown>;
+	for (const key of Object.keys(record)) {
+		if (key !== "port") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+	}
+	const port = record.port;
+	if (port === undefined) return undefined;
+	if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+		throw new HienaError("invalid_arguments", "port must be an integer 1-65535");
+	}
+	return port;
+}
+
+function controlJson(value: unknown): JsonValue {
+	return value as JsonValue;
 }
 
 function redactAuditArgs(args: unknown, extraHeaders: readonly string[]): string {

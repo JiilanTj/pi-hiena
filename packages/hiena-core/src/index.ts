@@ -11,6 +11,8 @@ export * from "./ids.ts";
 export * from "./limits.ts";
 export * from "./paths.ts";
 export * from "./presenter.ts";
+export * from "./proxy/ca.ts";
+export * from "./proxy/proxy-manager.ts";
 export * from "./scope/check.ts";
 export * from "./scope/network.ts";
 export * from "./scope/policy.ts";

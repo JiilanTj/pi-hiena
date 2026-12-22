@@ -36,6 +36,7 @@ export interface PresentedFlowDetails {
 	startedAt: number;
 	durationMs: number | null;
 	scopeRevision: number;
+	wsMessageCount?: number;
 	request: {
 		method: string;
 		url: string;

@@ -34,7 +34,7 @@ describe("hiena-pi extension", () => {
 		const fake = fakeExtensionApi();
 		hiena(fake.pi);
 		expect([...fake.tools.keys()].sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
-		expect(fake.tools.size).toBe(25);
+		expect(fake.tools.size).toBe(27);
 		for (const spec of TOOLS) {
 			const registered = fake.tools.get(spec.name);
 			expect(registered?.parameters, spec.name).toBeDefined();

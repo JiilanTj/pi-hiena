@@ -30,6 +30,7 @@ export interface ControlOptions {
 	signal?: AbortSignal;
 	autoStart?: boolean;
 	timeoutMs?: number;
+	args?: unknown;
 }
 
 /** Calls one model tool on the Hiena service. */
@@ -63,7 +64,12 @@ export async function callServiceTool(
 export async function controlService(action: string, options: ControlOptions = {}): Promise<JsonValue> {
 	const paths = options.paths ?? resolveHienaPaths();
 	const id = randomUUID();
-	const frame: ClientFrame = { kind: "control", id, action };
+	const frame: ClientFrame = {
+		kind: "control",
+		id,
+		action,
+		...(options.args === undefined ? {} : { args: options.args }),
+	};
 	const response = await exchangeFrame(paths, frame, options);
 	if (response.kind !== "control_result") throw new HienaError("internal", "Unexpected service frame");
 	if (response.ok) return response.result;

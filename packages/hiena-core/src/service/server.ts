@@ -94,7 +94,7 @@ export async function startServiceServer(
 			const controller = new AbortController();
 			controllers.add(controller);
 			void service
-				.handleControl(frame.action)
+				.handleControl(frame.action, frame.args)
 				.then((result) => {
 					write({ kind: "control_result", id: frame.id, ok: true, result });
 				})

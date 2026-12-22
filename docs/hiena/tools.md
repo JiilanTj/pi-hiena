@@ -40,7 +40,7 @@ by these limits; they apply to what is returned to the model.
 | Body preview (`bodyLimit`) | 16 KiB (16384 bytes) | 64 KiB (65536 bytes) |
 | Stored captured body (per request/response) | — | 16 MiB via CDP, 32 MiB via proxy/http; larger is stored truncated with `body_truncated` |
 | Console entries (`limit`) | 100 | 500 |
-| WebSocket message preview (`flow_messages`) | 8 KiB per message, 50 messages | 32 KiB, 200 messages |
+| WebSocket message preview (`flow_messages`, `previewBytes`) | 8 KiB per message, 50 messages | 32 KiB, 200 messages |
 | Snapshot output (`maxChars`) | 16000 chars | 64000 chars |
 | Diff preview | 16 KiB | 64 KiB |
 | `browser_wait` timeout | 10 s | 60 s (or 10 min for `kind: "user"`) |
@@ -192,7 +192,7 @@ Closes one tab. Closing the browser itself is a CLI/service action, not a model 
 
 ## Traffic tools
 
-Flows are created by browser capture, proxy capture (phase 2), `http_send`, `flow_replay`, and
+Flows are created by browser capture, proxy capture, `http_send`, `flow_replay`, and
 `finding_verify`. Flow ids are `flw_*`. Headers are returned as ordered `[name, value]` pairs with sensitive
 values replaced by `<redacted>`.
 
@@ -354,31 +354,42 @@ capped by `bodyLimit`.
 }
 ```
 
-### `flow_messages` (phase 2)
+### `flow_messages`
 
-Returns captured WebSocket frames for a flow with a WebSocket upgrade, paginated by `afterSeq`.
+Returns captured WebSocket frames for a flow with a WebSocket handshake, paginated by `afterSeq`. Text frames
+return UTF-8 text previews; binary frames return lowercase hex previews. `nextSeq` is the last returned sequence
+number (or `afterSeq` when the page is empty), suitable for the next call. `previewBytes` bounds characters per
+preview (default 8 KiB, max 32 KiB); captures above the capture cap or previews cut by `previewBytes` set
+`truncated: true`. `size` is the full frame payload size before truncation. Works for browser CDP capture and
+proxy addon capture.
 
 ```ts
-{ flowId: string, afterSeq?: number, limit?: number }
+{ flowId: string, afterSeq?: number, limit?: number, previewBytes?: number }
 → {
   messages: Array<{
     seq: number, direction: "sent" | "received", atMs: number,
     opcode: "text" | "binary", size: number,
-    preview: string,                        // text preview or hex/description; truncated as needed
+    preview: string,                        // UTF-8 text for text frames, lowercase hex for binary frames
     truncated: boolean
   }>,
   nextSeq: number
 }
 ```
 
-### `proxy_status` (phase 2)
+### `proxy_status`
 
-Read-only proxy and capture health. State is changed only by user CLI (`hiena proxy start|stop|trust-ca`).
+Read-only proxy and capture health. State is changed only by user CLI (`hiena proxy start|stop|status|trust-ca|
+untrust-ca`); the model cannot start, stop, or reconfigure the proxy. `available` is false when `mitmdump` is not
+found (`HIENA_MITMDUMP_PATH` or PATH). `ca.trusted` reports macOS trust-store state without exposing the CA key
+or path.
 
 ```ts
 {} → {
-  available: boolean, running: boolean, address?: string,   // e.g. "127.0.0.1:8080"
-  capturedFlows: number, droppedFlows: number,
+  available: boolean,
+  running: boolean,
+  address?: string,                           // e.g. "127.0.0.1:8080", present only while running
+  capturedFlows: number,
+  droppedFlows: number,
   ca: { trusted: boolean }
 }
 ```

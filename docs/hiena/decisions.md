@@ -213,3 +213,28 @@ patch allowed by D1.
 
 **Consequences:** the e2e tests remain skipped without `OPENROUTER_API_KEY`; no runtime behavior changes; if
 upstream fixes the same drift, prefer upstream's change when reconciling.
+
+## D14 — Phase 2 proxy: external mitmdump sidecar, runtime-only state, shared CA, short socket path
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Phase 2 adds proxy capture and WebSocket messages. Choices were needed on how mitmproxy is
+installed/owned, where its CA lives, how proxy state is controlled, and how the capture socket is addressed on
+macOS (104-byte `sun_path` limit; long temp homes exceeded it).
+
+**Decision:** Resolve a user-installed `mitmdump` from `HIENA_MITMDUMP_PATH` or PATH (verified with 12.3.2) and
+spawn it per engagement bound to `127.0.0.1`; do not manage Python environments. Run proxy state in memory only
+(CLI control actions `proxy_start`/`proxy_stop`/`proxy_status`/`proxy_ensure_ca`/`proxy_trust_ca`/
+`proxy_untrust_ca`, args `{port?}`, default 8080), never persisted and never model-settable. Use one shared CA
+confdir `$HIENA_HOME/proxy-conf`; trust/untrust are CLI-only macOS `security` commands (runner injectable in
+tests) and always report the SHA-256 fingerprint and audit `ca_trusted`/`ca_untrusted`. Capture socket is
+`run/px-<engagement-suffix>.sock` mode 0600; addon protocol v1 NDJSON (`hello`, `flow`, `ws_open`,
+`ws_message`, `stats`) uses a background sender thread with a 256-entry queue; drops become `capture_dropped`
+audit events and `proxy_status.droppedFlows`. Browser launched while the proxy runs gets `--proxy-server` plus
+`--proxy-bypass-list=<-loopback>`. WebSocket frame capture and `flow_messages` (with optional `previewBytes`)
+serve both CDP and proxy sources; `browser.subresourcePolicy: "block_outside"` extends the Fetch guard to
+non-document requests and audits `browser_subresource_blocked`; `hiena gc` removes unreferenced artifacts.
+
+**Consequences:** no bundled Python; proxies are per-session unless started again; one CA per HIENA_HOME (all
+engagements share the mitmproxy CA); toggling the proxy does not relaunch an open browser; proxy-integration
+tests skip when `mitmdump` is unavailable; strict out-of-scope blocking at the proxy itself remains deferred.

@@ -108,6 +108,10 @@ export async function dispatchToolHandler(
 			return handleFlowReplay(service, rawArgs, context);
 		case "flow_diff":
 			return handleFlowDiff(service, rawArgs);
+		case "flow_messages":
+			return handleFlowMessages(service, rawArgs);
+		case "proxy_status":
+			return handleProxyStatus(service, rawArgs);
 		case "evidence_save":
 			return handleEvidenceSave(service, rawArgs);
 		case "evidence_list":
@@ -672,7 +676,10 @@ async function handleFlowGet(service: HienaService, rawArgs: unknown): Promise<T
 	const flow = engagement.store.getFlow(flowId);
 	if (flow === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
 	const extraHeaders = engagement.currentScope().policy.redaction.extraHeaders;
-	return jsonResult(await presentFlowDetails(flow, engagement.artifacts, extraHeaders, bodyLimit));
+	const details = await presentFlowDetails(flow, engagement.artifacts, extraHeaders, bodyLimit);
+	const wsMessageCount = engagement.store.countFlowMessages(flowId);
+	if (wsMessageCount > 0) details.wsMessageCount = wsMessageCount;
+	return jsonResult(details);
 }
 
 interface ReplayOverrides {
@@ -864,6 +871,82 @@ async function handleFlowDiff(service: HienaService, rawArgs: unknown): Promise<
 		previewLimit: bodyLimit,
 	});
 	return jsonResult(diff);
+}
+
+async function handleFlowMessages(service: HienaService, rawArgs: unknown): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["flowId", "afterSeq", "limit", "previewBytes"], "flow_messages");
+	const flowId = requireString(args, "flowId");
+	const afterSeqRaw = optionalNumber(args, "afterSeq");
+	if (afterSeqRaw !== undefined && (!Number.isInteger(afterSeqRaw) || afterSeqRaw < 0)) {
+		throw new HienaError("invalid_arguments", "afterSeq must be a non-negative integer");
+	}
+	const limit = clampLimit(optionalNumber(args, "limit"), LIMITS.wsMessagesDefault, 1, LIMITS.wsMessagesMax);
+	const previewBytes = clampLimit(
+		optionalNumber(args, "previewBytes"),
+		LIMITS.wsPreviewDefault,
+		1,
+		LIMITS.wsPreviewMax,
+	);
+	const engagement = service.engagement();
+	if (engagement.store.getFlow(flowId) === undefined) {
+		throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
+	}
+	const afterSeq = afterSeqRaw ?? 0;
+	const rows = engagement.store.listFlowMessages(flowId, afterSeq, limit);
+	const messages: Array<{
+		seq: number;
+		direction: string;
+		atMs: number;
+		opcode: string;
+		size: number;
+		preview: string;
+		truncated: boolean;
+	}> = [];
+	for (const row of rows) {
+		let preview = "";
+		let truncated = row.payloadTruncated;
+		if (row.payloadHash !== null) {
+			const bytes = await engagement.artifacts.read(row.payloadHash);
+			if (bytes === null) {
+				truncated = true;
+			} else if (row.opcode === "text") {
+				const text = bytes.toString("utf8");
+				truncated = truncated || text.length > previewBytes;
+				preview = text.slice(0, previewBytes);
+			} else {
+				const hex = bytes.toString("hex");
+				truncated = truncated || hex.length > previewBytes;
+				preview = hex.slice(0, previewBytes);
+			}
+		} else if (row.size > 0 && row.opcode === "binary") {
+			// Non-empty binary payload without retained bytes is still a truncated frame.
+			truncated = true;
+		}
+		messages.push({
+			seq: row.seq,
+			direction: row.direction,
+			atMs: row.atMs,
+			opcode: row.opcode,
+			size: row.size,
+			preview,
+			truncated,
+		});
+	}
+	const nextSeq = messages.at(-1)?.seq ?? afterSeq;
+	return jsonResult({ messages, nextSeq });
+}
+
+function handleProxyStatus(service: HienaService, rawArgs: unknown): ToolResult {
+	expectArgs(rawArgs, [], "proxy_status");
+	const status = service.proxyStatus();
+	return jsonResult({
+		available: status.available,
+		running: status.running,
+		...(status.address === null ? {} : { address: status.address }),
+		capturedFlows: status.capturedFlows,
+		droppedFlows: status.droppedFlows,
+		ca: { trusted: status.ca.trusted },
+	});
 }
 
 // ---------------------------------------------------------------------------

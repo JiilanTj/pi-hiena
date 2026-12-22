@@ -181,9 +181,9 @@ Every audit event records: monotonic `seq`, timestamp, actor (`agent`, `user`, `
 structured detail (flow ids, evidence ids, finding ids, profile name). Actions include at least: `tool_call`
 (every call with allow/deny/error), `scope_revision_created`, `engagement_created`, `network_request` for active
 requests, `scope_denied`, `credential_used`, `browser_tab_opened`/`closed`, `browser_navigation_blocked`,
-`proxy_started`/`stopped`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`,
-`finding_status_changed`, `finding_verified`, `capture_dropped`, and `export`. Full table in
-[data-model.md](data-model.md#audit_events).
+`browser_subresource_blocked`, `proxy_started`/`stopped`/`exited`/`handshake_failed`, `ca_trusted`/`untrusted`,
+`evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `capture_dropped`, `gc`,
+and `export`. Full table in [data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules
 

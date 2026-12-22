@@ -13,7 +13,7 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 | --- | --- | --- |
 | 0 | Design | `docs/hiena/*`, AGENTS.md rules, fork README notice (done) |
 | 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI (implemented 2026-12-22) |
-| 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking |
+| 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking (implemented 2026-12-22) |
 | 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates |
 | 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples |
 | 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export |
@@ -103,6 +103,14 @@ Explicitly not in phase 1: mitmproxy/proxy capture, WebSocket messages tool, per
 credential profiles, standalone Durable sessions, web inspector, recon/fuzz tools, subagents, Tauri.
 
 ## Phase 2: proxy and traffic depth
+
+Status: implemented 2026-12-22. Verified against mitmproxy 12.3.2 installed in a temporary venv via
+`HIENA_MITMDUMP_PATH`; the proxy integration test skips when `mitmdump` is unavailable. Implementation notes:
+proxy state is runtime-only (default port 8080, started/stopped by CLI control actions, not persisted); the
+capture socket is `run/px-<engagement-suffix>.sock` to stay under macOS's 104-byte `sun_path` limit; the CA is
+one per `$HIENA_HOME/proxy-conf` shared by engagements; the browser uses `--proxy-bypass-list=<-loopback>` so
+loopback targets are also captured; browser-context requests keep manual redirects; `flow_messages` accepts an
+optional `previewBytes` (8 KiB default, 32 KiB max).
 
 Deliverables: mitmproxy addon + supervisor + unix socket stream; proxy flows (`source: "proxy"`); CA commands
 (`proxy trust-ca`/`untrust-ca`/`status`); `proxy_status` tool; `flow_messages` tool (WebSocket frames from

@@ -15,6 +15,7 @@ import type {
 	FindingRecord,
 	FindingSeverity,
 	FindingStatus,
+	FlowMessageRecord,
 	FlowRecord,
 	FlowSearchFilter,
 	FlowSource,
@@ -315,6 +316,89 @@ export class HienaStore {
 	/** Links a flow to a parent (used when a browser-captured replay has a source flow). */
 	setFlowParent(flowId: string, parentFlowId: string): void {
 		this.db.prepare("UPDATE flows SET parent_flow_id = ? WHERE id = ?").run(parentFlowId, flowId);
+	}
+
+	/** Appends one captured WebSocket message to a flow and returns its per-flow sequence number. */
+	insertFlowMessage(input: {
+		flowId: string;
+		direction: "sent" | "received";
+		atMs: number;
+		opcode: "text" | "binary";
+		size: number;
+		payloadHash: string | null;
+		payloadTruncated: boolean;
+	}): number {
+		const row = this.db
+			.prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM flow_messages WHERE flow_id = ?")
+			.get(input.flowId) as Row;
+		const seq = numberField(row, "max_seq") + 1;
+		this.db
+			.prepare(
+				`INSERT INTO flow_messages(flow_id, seq, direction, at_ms, opcode, size, payload_hash, payload_truncated)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				input.flowId,
+				seq,
+				input.direction,
+				input.atMs,
+				input.opcode,
+				input.size,
+				input.payloadHash,
+				input.payloadTruncated ? 1 : 0,
+			);
+		return seq;
+	}
+
+	/** Lists WebSocket messages of a flow after a sequence number, oldest first. */
+	listFlowMessages(flowId: string, afterSeq: number, limit: number): FlowMessageRecord[] {
+		const rows = this.db
+			.prepare(
+				`SELECT seq, direction, at_ms, opcode, size, payload_hash, payload_truncated
+				FROM flow_messages WHERE flow_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+			)
+			.all(flowId, afterSeq, limit) as Row[];
+		return rows.map((row) => ({
+			seq: numberField(row, "seq"),
+			direction: stringField(row, "direction") as "sent" | "received",
+			atMs: numberField(row, "at_ms"),
+			opcode: stringField(row, "opcode") as "text" | "binary",
+			size: numberField(row, "size"),
+			payloadHash: nullableStringField(row, "payload_hash"),
+			payloadTruncated: numberField(row, "payload_truncated") === 1,
+		}));
+	}
+
+	/** Number of captured WebSocket messages for a flow. */
+	countFlowMessages(flowId: string): number {
+		const row = this.db.prepare("SELECT COUNT(*) AS count FROM flow_messages WHERE flow_id = ?").get(flowId) as Row;
+		return numberField(row, "count");
+	}
+
+	/** Number of flows recorded from one source. */
+	countFlowsBySource(source: FlowSource): number {
+		const row = this.db.prepare("SELECT COUNT(*) AS count FROM flows WHERE source = ?").get(source) as Row;
+		return numberField(row, "count");
+	}
+
+	/** Unreferenced artifact rows (hash and stored size) that no flow, message, or evidence references. */
+	listUnreferencedArtifacts(): Array<{ hash: string; size: number }> {
+		const rows = this.db
+			.prepare(
+				`SELECT hash, size FROM artifacts WHERE hash NOT IN (
+					SELECT request_body_hash FROM flows WHERE request_body_hash IS NOT NULL
+					UNION SELECT response_body_hash FROM flows WHERE response_body_hash IS NOT NULL
+					UNION SELECT payload_hash FROM flow_messages WHERE payload_hash IS NOT NULL
+					UNION SELECT ref FROM evidence_refs WHERE kind = 'artifact'
+				) ORDER BY hash`,
+			)
+			.all() as Row[];
+		return rows.map((row) => ({ hash: stringField(row, "hash"), size: numberField(row, "size") }));
+	}
+
+	/** Deletes an artifact row (file removal is the caller's job). */
+	deleteArtifactRow(hash: string): void {
+		this.db.prepare("DELETE FROM artifacts WHERE hash = ?").run(hash);
 	}
 
 	getFlow(id: string): FlowRecord | undefined {

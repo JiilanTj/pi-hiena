@@ -83,6 +83,16 @@ export interface FlowSearchFilter {
 	urlText?: string;
 }
 
+export interface FlowMessageRecord {
+	seq: number;
+	direction: "sent" | "received";
+	atMs: number;
+	opcode: "text" | "binary";
+	size: number;
+	payloadHash: string | null;
+	payloadTruncated: boolean;
+}
+
 export type EvidenceRefKind = "flow" | "artifact";
 
 export interface EvidenceRef {

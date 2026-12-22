@@ -71,4 +71,17 @@ export class ArtifactStore {
 		if (!existsSync(file)) return null;
 		return readFileSync(file);
 	}
+
+	/** Removes an artifact file if present; returns whether a file was deleted. */
+	async remove(hash: string): Promise<boolean> {
+		const file = this.pathFor(hash);
+		try {
+			await fs.unlink(file);
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return false;
+			throw error;
+		}
+	}
 }

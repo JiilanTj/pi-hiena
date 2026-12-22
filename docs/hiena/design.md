@@ -171,9 +171,10 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
   engagement id), launched headed by the service on demand. `HIENA_CHROME_HEADLESS=1` runs Chrome headless for
   CI and fixture tests. The user logs in manually once; cookies and storage persist in the profile.
 - Launch flags: dedicated `--user-data-dir`, `--remote-debugging-pipe` (no TCP debugging port),
-  `--no-first-run`, `--no-default-browser-check`, and `--proxy-server=http://127.0.0.1:<port>` when the proxy
-  capture is enabled. Chrome is discovered at the standard macOS location or `HIENA_CHROME_PATH`; a missing or
-  incompatible Chrome fails with `browser_unavailable`.
+  `--no-first-run`, `--no-default-browser-check`, and `--proxy-server=http://127.0.0.1:<port>` together with
+  `--proxy-bypass-list=<-loopback>` when the proxy capture is running at browser launch. Chrome is discovered at
+  the standard macOS location or `HIENA_CHROME_PATH`; a missing or incompatible Chrome fails with
+  `browser_unavailable`.
 - The service owns a small CDP client over the pipe (null-terminated JSON frames) instead of embedding
   Playwright/Puppeteer: deterministic behavior, no browser download, and exact control over which domains are
   attached and captured. The service tracks tabs in memory (`tab_*` handles); after a service restart tabs are
@@ -185,12 +186,14 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
   removed nodes make old refs fail with `ref_stale`; the agent re-snapshots. Actions require refs from the
   tab's latest snapshot generation.
 - Network capture: attach `Network`, `Page`, `Runtime`, `Log`, and `Fetch` domains per tab. Completed requests
-  become flows with source `browser`, including failures, redirect hops, and WebSocket frames (messages tool in
-  phase 2; capture can record them from phase 1). Response bodies are fetched via `Network.getResponseBody`;
-  evicted bodies set `body_unavailable`.
-- Navigation guard: main-frame document navigations triggered by tool actions are intercepted via `Fetch`;
-  out-of-scope targets fail the request and surface as `scope_denied`. Subresource loads (scripts, images,
-  fonts, XHR the page itself starts) are recorded; blocking them is an optional strict policy in phase 2+.
+  become flows with source `browser`, including failures, redirect hops, and WebSocket handshakes/frames.
+  Response bodies are fetched via `Network.getResponseBody`; evicted bodies set `body_unavailable`. WebSocket
+  handshake flows use the HTTP-equivalent URL (`ws://` → `http://`, `wss://` → `https://`) with status 101;
+  frames go to `flow_messages` via a controller callback and `flow_get` reports `wsMessageCount`.
+- Navigation/subresource guard: `Fetch` pauses requests. Document requests are always scope-checked; out-of-scope
+  targets fail the request and surface as `scope_denied`. Non-document requests pass through in `observe` mode;
+  with `browser.subresourcePolicy: "block_outside"` they are scope-checked too, blocked with
+  `BlockedByClient`, and audited as `browser_subresource_blocked` without failing the current tool call.
 - Screenshots are returned as image blocks to the model and stored as artifacts. Downloads stay in the dedicated
   profile's download directory under `$HIENA_HOME` and are never opened or executed automatically.
 - No JavaScript evaluation tool in phase 1. A later `browser_eval` needs a separate decision because arbitrary
@@ -228,7 +231,7 @@ All captures become flows in one table with `source`:
 | Source | Origin |
 | --- | --- |
 | `browser` | CDP `Network` capture from dedicated or shared tabs |
-| `proxy` | mitmproxy addon events (phase 2) |
+| `proxy` | mitmproxy addon events |
 | `http` | Hiena's guarded HTTP client (`http_send`) |
 | `replay` | `flow_replay` and `finding_verify` re-sends |
 
@@ -275,21 +278,36 @@ see section 8.
 
 ### Proxy sidecar (phase 2)
 
-- `mitmdump` from the user's installation (Homebrew, pipx, or python venv; documented version range) runs as a
-  child of the service with `--scripts packages/hiena-core/sidecars/mitmproxy/addon.py` and a per-engagement
-  `confdir` (`$HIENA_HOME/proxy-conf`), listening on `127.0.0.1:<port>` only.
-- The addon streams NDJSON envelopes to a service unix socket (`run/proxy-<engagement>.sock`, mode `0600`) after
-  a version handshake: completed flows with request/response, WebSocket messages, stats with drop counters.
-  Bodies above the capture cap are truncated and flagged; queue overflow drops flows with counters instead of
-  blocking the proxy.
-- The CA is generated into the confdir (`0700`). `hiena proxy trust-ca` shows the fingerprint and runs the
-  macOS trust command with user authentication; nothing auto-trusts a CA. `untrust` removes it. The CA key never
-  leaves the confdir and is never returned by a tool.
-- The dedicated browser uses the proxy via `--proxy-server` when enabled; other apps are not routed
-  automatically. The model cannot start/stop the proxy or change its port; `proxy_status` is read-only.
-- Scope remains enforced on Hiena's active tools (`http_send`, `flow_replay`, browser navigations). The proxy is
-  passive capture for whatever the user routes through it; strict egress blocking at the proxy is an optional
-  policy for later.
+- `mitmdump` from the user's installation (Homebrew, pipx, or a Python venv; verified with 12.3.2) is resolved
+  from `HIENA_MITMDUMP_PATH` or `PATH`; the service does not manage Python environments. It runs per engagement
+  as a child of the service with `--quiet --listen-host 127.0.0.1 --listen-port <port> --set
+  confdir=$HIENA_HOME/proxy-conf --scripts packages/hiena-core/sidecars/mitmproxy/addon.py`. State is
+  runtime-only (default port 8080); the model cannot start/stop the proxy or change its port, only the CLI's
+  control actions can (`proxy_start`/`proxy_stop`/`proxy_status`).
+- The addon streams NDJSON envelopes to a service unix socket (`run/px-<engagement-suffix>.sock`, mode `0600`;
+  the short name stays under macOS's 104-byte socket path limit) after a `hello` version handshake: completed
+  flows with request/response (`flow`), WebSocket handshakes (`ws_open`) and frames (`ws_message`), and periodic
+  cumulative drop stats (`stats`). Bodies above the capture cap are truncated and flagged; the addon uses a
+  bounded queue (256 entries) on a background sender thread, counts drops instead of blocking the proxy, and the
+  service audits `capture_dropped` as the counter grows. A proxy crash is audited (`proxy_exited`) and does not
+  take the service down; a later `proxy_start` relaunches it.
+- The CA is generated into `$HIENA_HOME/proxy-conf` (`0700`) on first proxy start or on demand (`proxy_ensure_ca`,
+  used by `hiena proxy trust-ca`/`proxy_status`). `hiena proxy trust-ca` prints the certificate's SHA-256
+  fingerprint and certificate path, then runs `security add-trusted-cert -r trustRoot -k <login keychain> <cert>`
+  (macOS user trust; may prompt for authentication); `hiena proxy untrust-ca` removes trust with
+  `security remove-trusted-cert` when currently trusted. `proxy_status.ca.trusted` comes from
+  `security verify-cert`. Nothing auto-trusts a CA; the CA key never leaves the confdir and is never returned by
+  a tool. Both actions are audited (`ca_trusted`, `ca_untrusted`, actor `user`).
+- The dedicated browser uses the proxy via `--proxy-server=http://127.0.0.1:<port>` and
+  `--proxy-bypass-list=<-loopback>` (no implicit loopback bypass) when the proxy is running at browser launch;
+  other apps are not routed automatically. Toggling the proxy does not relaunch an already open browser, so the
+  browser is restarted (CLI) to pick up the new setting. `proxy_status` is read-only and reports availability,
+  running state, address, captured/dropped counts, and CA trust.
+- Scope remains enforced on Hiena's active tools (`http_send`, `flow_replay`, browser navigations and, under
+  `block_outside`, subresources). The proxy itself is passive capture; strict out-of-scope blocking at the proxy
+  remains a later option.
+- `hiena gc` (service control action `gc`, actor `user`, audited) deletes artifacts not referenced by any flow,
+  WebSocket message, or evidence record, along with their `artifacts` rows, and reports removed count/bytes.
 
 ## 8. Evidence, findings, validation
 
@@ -357,14 +375,15 @@ later it is only a window around the same local service.
   100k flows with indexed filters, browser snapshot under 200 ms on ordinary pages. These are budgets to measure
   in phase 1 benches, not guarantees.
 - Storage is never pruned automatically. Engagements are deleted by user CLI; `hiena gc` removes artifacts
-  unreferenced by any flow/evidence later.
+  unreferenced by any flow, WebSocket message, or evidence record.
 
 ## 13. Open questions
 
 These are explicitly undecided; resolve in the named phase and log the decision in [decisions.md](decisions.md):
 
 1. `browser_eval` (page-context JS execution): ever, and with what restrictions? (phase 3+)
-2. Proxy default on/off per engagement, and whether to add strict out-of-scope blocking at the proxy. (phase 2)
+2. Strict out-of-scope egress blocking at the proxy itself (beyond Hiena's active tools and browser subresource
+   policy). (later phase)
 3. Web inspector stack: plain server + React vs Chord web client. (phase 3)
 4. Standalone session runtime details on Durable: how sessions map to engagements and how approval gates are
    surfaced in CLI/TUI. (phase 3)
@@ -372,5 +391,5 @@ These are explicitly undecided; resolve in the named phase and log the decision 
    hostnames) are pinned by implementation tests before phase 1 ships.
 6. Report formats for export (Markdown/JSON/HTML) and whether reports embed raw request/response or redacted
    views. (phase 5)
-7. Retention defaults and `hiena gc` policy. (phase 2+)
+7. Retention defaults and automatic pruning policy (`hiena gc` exists on demand). (later phase)
 8. Whether Pi's built-in `bash` should be offered in the default Hiena profile or only with isolation (phase 6).
