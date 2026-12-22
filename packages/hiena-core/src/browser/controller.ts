@@ -1,0 +1,1521 @@
+// Browser controller: dedicated Chrome profile over CDP, tabs, snapshots/refs, actions, and network capture.
+
+import { mkdirSync } from "node:fs";
+import { HienaError } from "../errors.ts";
+import { newId } from "../ids.ts";
+import { LIMITS } from "../limits.ts";
+import type { ScopeCheck, ScopeDenyReason } from "../scope/check.ts";
+import type { ExchangeRequestInput, ExchangeResponseInput } from "../store/flow-recorder.ts";
+import type { HeaderPair } from "../store/types.ts";
+import { CdpConnection, type CdpEvent } from "./cdp.ts";
+import { findChromeExecutable } from "./chrome.ts";
+
+/** A captured browser exchange before the service records it as a flow. */
+export interface BrowserCapturedFlow {
+	tabId: string;
+	startedAt: number;
+	durationMs: number;
+	request: ExchangeRequestInput;
+	response: ExchangeResponseInput | null;
+	error: { code: string; message: string } | null;
+}
+
+/** Records a captured flow and resolves with its flow id. */
+export type CaptureSink = (capture: BrowserCapturedFlow) => Promise<string>;
+
+export interface BrowserControllerOptions {
+	profileDir: string;
+	executablePath?: string;
+	proxyServer?: string;
+	headless?: boolean;
+	checkNavigation: (rawUrl: string, method: string) => Promise<ScopeCheck>;
+	onFlow?: CaptureSink;
+}
+
+export interface TabInfo {
+	tab: string;
+	url: string;
+	title: string;
+}
+
+export interface ConsoleEntry {
+	seq: number;
+	level: "debug" | "log" | "info" | "warn" | "error";
+	text: string;
+	url?: string;
+	line?: number;
+}
+
+export interface WaitForSpec {
+	for:
+		| { kind: "load" }
+		| { kind: "selector"; selector: string; state?: "present" | "visible" | "removed" }
+		| { kind: "network_idle"; idleMs?: number }
+		| { kind: "user" };
+	timeoutMs?: number;
+}
+
+export interface WaitResult {
+	satisfied: boolean;
+	waitedMs: number;
+}
+
+export interface TabRequestSpec {
+	method: string;
+	url: string;
+	headers: HeaderPair[];
+	body: Buffer | null;
+	redirects: "manual" | "follow";
+	timeoutMs: number;
+}
+
+interface BlockedNavigation {
+	seq: number;
+	url: string;
+	reason: ScopeDenyReason;
+	message: string;
+	at: number;
+}
+
+interface SnapshotState {
+	snapshotId: string;
+	refs: Set<string>;
+}
+
+interface PendingRequest {
+	requestId: string;
+	startedAt: number;
+	method: string;
+	url: string;
+	headers: HeaderPair[];
+	body: Buffer | null;
+	extraRequestHeaders: HeaderPair[] | null;
+	responseStatus: number | null;
+	responseHeaders: HeaderPair[] | null;
+	responseExtraHeaders: HeaderPair[] | null;
+	responseMime: string | null;
+	responseHttpVersion: string | null;
+}
+
+interface PageEventWaiter {
+	events: Set<string>;
+	resolve: () => void;
+}
+
+interface TabState {
+	tabId: string;
+	targetId: string;
+	sessionId: string;
+	url: string;
+	title: string;
+	snapshot: SnapshotState | null;
+	consoleEntries: ConsoleEntry[];
+	nextConsoleSeq: number;
+	blockedEvents: BlockedNavigation[];
+	blockedSeq: number;
+	blockedWaiters: Set<() => void>;
+	pending: Map<string, PendingRequest>;
+	blockedNetworkIds: Set<string>;
+	inFlight: Set<string>;
+	lastNetworkActivity: number;
+	pageEventWaiters: Set<PageEventWaiter>;
+	userWaiters: Set<() => void>;
+}
+
+interface RecentFlow {
+	flowId: string;
+	tabId: string;
+	method: string;
+	url: string;
+	startedAt: number;
+}
+
+interface FlowWaiter {
+	tabId: string;
+	method: string;
+	url: string;
+	minStartedAt: number;
+	resolve: (flowId: string | null) => void;
+}
+
+const SNAPSHOT_SCRIPT = (view: "actionable" | "text", maxChars: number): string => `(() => {
+	const view = ${JSON.stringify(view)};
+	const maxChars = ${JSON.stringify(maxChars)};
+	for (const el of document.querySelectorAll("[data-hiena-ref]")) el.removeAttribute("data-hiena-ref");
+	const lines = [];
+	const refs = [];
+	const isVisible = (el) => {
+		const r = el.getBoundingClientRect();
+		if (r.width <= 0 || r.height <= 0) return false;
+		const s = getComputedStyle(el);
+		return s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0";
+	};
+	if (view === "actionable") {
+		const selector = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="menuitem"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+		const els = Array.from(document.querySelectorAll(selector));
+		let n = 0;
+		for (const el of els) {
+			if (!isVisible(el)) continue;
+			n += 1;
+			const ref = "e" + n;
+			el.setAttribute("data-hiena-ref", ref);
+			refs.push(ref);
+			let label = "";
+			const aria = el.getAttribute("aria-label");
+			if (aria) label = aria;
+			else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
+				label = el.getAttribute("placeholder") || el.getAttribute("name") || el.getAttribute("title") || "";
+			} else {
+				label = (el.innerText || el.textContent || "").trim();
+			}
+			label = String(label).replace(/\\s+/g, " ").slice(0, 120);
+			let detail = el.tagName.toLowerCase();
+			const type = el.getAttribute("type");
+			if (type) detail += "[type=" + type + "]";
+			const href = el.getAttribute("href");
+			if (href && el.tagName === "A") detail += " href=" + JSON.stringify(href.slice(0, 200));
+			lines.push(ref + " " + detail + " " + JSON.stringify(label));
+		}
+	}
+	const bodyText = ((document.body && document.body.innerText) || "").replace(/\\n{3,}/g, "\\n\\n").trim();
+	let text = view === "text" ? bodyText : (lines.length ? lines.join("\\n") + "\\n---\\n" : "") + bodyText;
+	let truncated = false;
+	if (text.length > maxChars) {
+		text = text.slice(0, maxChars);
+		truncated = true;
+	}
+	return { text, refs, truncated, title: document.title || "", url: location.href };
+})()`;
+
+const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
+	Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+	Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+	Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+	Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+	Delete: { key: "Delete", code: "Delete", keyCode: 46 },
+	ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+	ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+	ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+	ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+	PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
+	PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+	Home: { key: "Home", code: "Home", keyCode: 36 },
+	End: { key: "End", code: "End", keyCode: 35 },
+};
+
+/** Owns one launched Chrome process and its tabs. */
+export class BrowserController {
+	private readonly options: BrowserControllerOptions;
+	private cdp: CdpConnection | null = null;
+	private tabs = new Map<string, TabState>();
+	private tabsBySession = new Map<string, TabState>();
+	private activeTabId: string | null = null;
+	private captureChain: Promise<void> = Promise.resolve();
+	private recentFlows: RecentFlow[] = [];
+	private flowWaiters = new Set<FlowWaiter>();
+	private closed = false;
+	private exitReason = "";
+	private closeListeners = new Set<(reason: string) => void>();
+
+	private constructor(options: BrowserControllerOptions) {
+		this.options = options;
+	}
+
+	/** Launches Chrome with the dedicated profile and connects over the debugging pipe. */
+	static async launch(options: BrowserControllerOptions): Promise<BrowserController> {
+		const controller = new BrowserController(options);
+		await controller.start();
+		return controller;
+	}
+
+	private async start(): Promise<void> {
+		mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
+		const executable = this.options.executablePath ?? findChromeExecutable();
+		const args = [
+			`--user-data-dir=${this.options.profileDir}`,
+			"--remote-debugging-pipe",
+			"--no-first-run",
+			"--no-default-browser-check",
+			...(this.options.headless === true ? ["--headless=new", "--disable-gpu"] : []),
+			...(this.options.proxyServer === undefined ? [] : [`--proxy-server=${this.options.proxyServer}`]),
+			"about:blank",
+		];
+		const cdp = CdpConnection.spawn(executable, args);
+		this.cdp = cdp;
+		cdp.onEvent((event) => this.onCdpEvent(event));
+		cdp.onExit((reason) => {
+			this.markClosed(reason);
+		});
+		try {
+			await cdp.send("Browser.getVersion", {}, undefined, 15000);
+		} catch (error) {
+			await cdp.close();
+			throw error instanceof HienaError
+				? error
+				: new HienaError("browser_unavailable", "Chrome did not respond over CDP");
+		}
+	}
+
+	get isClosed(): boolean {
+		return this.closed;
+	}
+
+	/** Registers a close listener; returns an unsubscribe function. */
+	onClose(listener: (reason: string) => void): () => void {
+		if (this.closed) {
+			listener(this.exitReason);
+			return () => {};
+		}
+		this.closeListeners.add(listener);
+		return () => this.closeListeners.delete(listener);
+	}
+
+	/** Number of currently open tabs. */
+	tabCount(): number {
+		return this.tabs.size;
+	}
+
+	/** Opens a new tab at about:blank (or the given URL after the caller scoped it). */
+	async openTab(): Promise<TabInfo> {
+		const cdp = this.requireCdp();
+		const created = await cdp.send("Target.createTarget", { url: "about:blank" });
+		const targetId = expectString(created, "targetId");
+		const attached = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+		const sessionId = expectString(attached, "sessionId");
+		const tab: TabState = {
+			tabId: newId("tab"),
+			targetId,
+			sessionId,
+			url: "about:blank",
+			title: "",
+			snapshot: null,
+			consoleEntries: [],
+			nextConsoleSeq: 1,
+			blockedEvents: [],
+			blockedSeq: 0,
+			blockedWaiters: new Set(),
+			pending: new Map(),
+			blockedNetworkIds: new Set(),
+			inFlight: new Set(),
+			lastNetworkActivity: Date.now(),
+			pageEventWaiters: new Set(),
+			userWaiters: new Set(),
+		};
+		this.tabs.set(tab.tabId, tab);
+		this.tabsBySession.set(sessionId, tab);
+		this.activeTabId = tab.tabId;
+		try {
+			await Promise.all([
+				cdp.send("Page.enable", {}, sessionId),
+				cdp.send("Network.enable", {}, sessionId),
+				cdp.send("Runtime.enable", {}, sessionId),
+				cdp.send("Log.enable", {}, sessionId),
+				cdp.send(
+					"Fetch.enable",
+					{ patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] },
+					sessionId,
+				),
+			]);
+		} catch (error) {
+			this.removeTab(tab.tabId);
+			throw error;
+		}
+		return { tab: tab.tabId, url: tab.url, title: tab.title };
+	}
+
+	/** Lists open tabs with current URL and title where available. */
+	async listTabs(): Promise<Array<TabInfo & { active: boolean }>> {
+		const result: Array<TabInfo & { active: boolean }> = [];
+		for (const tab of this.tabs.values()) {
+			const info = await this.readPageInfo(tab);
+			result.push({ tab: tab.tabId, url: info.url, title: info.title, active: tab.tabId === this.activeTabId });
+		}
+		return result;
+	}
+
+	/** Returns the tab state or throws tab_not_found. */
+	private requireTab(tabId: string): TabState {
+		const tab = this.tabs.get(tabId);
+		if (tab === undefined) throw new HienaError("tab_not_found", `Browser tab not found: ${tabId}`);
+		this.activeTabId = tabId;
+		return tab;
+	}
+
+	/** Navigates a tab; redirects are checked by the Fetch navigation guard. */
+	async navigate(
+		tabId: string,
+		rawUrl: string,
+		wait: "load" | "domcontentloaded" | "none",
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<TabInfo> {
+		const tab = this.requireTab(tabId);
+		const cdp = this.requireCdp();
+		const beforeBlocked = tab.blockedSeq;
+		const eventWaiter =
+			wait === "none" ? null : this.addPageEventWaiter(tab, wait === "load" ? "load" : "domcontentloaded");
+		const blockedPromise = this.waitForBlockedAfter(tab, beforeBlocked, timeoutMs, signal);
+		try {
+			const response = await cdp.send("Page.navigate", { url: rawUrl }, tab.sessionId);
+			const errorText = typeof response.errorText === "string" ? response.errorText : null;
+			if (errorText !== null && errorText !== "") {
+				const blocked = await this.waitForBlockedAfter(tab, beforeBlocked, 250, signal);
+				if (blocked !== null) {
+					throw new HienaError("scope_denied", blocked.message, {
+						reason: blocked.reason === "private_address" ? "private_address" : "redirect_blocked",
+						url: blocked.url,
+						blockedUrl: blocked.url,
+					});
+				}
+				throw new HienaError("internal", `Navigation failed: ${errorText}`);
+			}
+			if (wait !== "none" && eventWaiter !== null) {
+				await Promise.race([
+					this.waitForPageEvent(tab, eventWaiter, timeoutMs, signal),
+					blockedPromise.then((blocked) => {
+						if (blocked !== null)
+							throw new HienaError("scope_denied", blocked.message, {
+								reason: blocked.reason === "private_address" ? "private_address" : "redirect_blocked",
+								url: blocked.url,
+								blockedUrl: blocked.url,
+							});
+					}),
+				]);
+			}
+			const blockedNow = await Promise.race([blockedPromise, delay(10, signal).then(() => null)]);
+			if (blockedNow !== null) {
+				throw new HienaError("scope_denied", blockedNow.message, {
+					reason: blockedNow.reason === "private_address" ? "private_address" : "redirect_blocked",
+					url: blockedNow.url,
+					blockedUrl: blockedNow.url,
+				});
+			}
+		} finally {
+			if (eventWaiter !== null) tab.pageEventWaiters.delete(eventWaiter);
+		}
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url, title: info.title };
+	}
+
+	/** Snapshot of the page as a bounded text tree with refs. */
+	async snapshot(
+		tabId: string,
+		view: "actionable" | "text",
+		maxChars: number,
+	): Promise<{ snapshotId: string; text: string; truncated: boolean; refCount: number }> {
+		const tab = this.requireTab(tabId);
+		const value = await this.evaluateValue(tab, SNAPSHOT_SCRIPT(view, maxChars));
+		if (!isRecord(value)) throw new HienaError("internal", "Snapshot script returned unexpected value");
+		const text = typeof value.text === "string" ? value.text : "";
+		const refsRaw = Array.isArray(value.refs) ? value.refs : [];
+		const refs = new Set(refsRaw.filter((ref): ref is string => typeof ref === "string"));
+		const snapshotId = newId("snp");
+		tab.snapshot = { snapshotId, refs };
+		if (typeof value.url === "string") tab.url = value.url;
+		if (typeof value.title === "string") tab.title = value.title;
+		return {
+			snapshotId,
+			text,
+			truncated: value.truncated === true,
+			refCount: refs.size,
+		};
+	}
+
+	/** Clicks an element from the latest snapshot. */
+	async click(
+		tabId: string,
+		ref: string,
+		signal?: AbortSignal,
+	): Promise<{ tab: string; url: string; title: string; navigated: boolean }> {
+		const tab = this.requireTab(tabId);
+		this.requireRef(tab, ref);
+		const before = await this.readPageInfo(tab);
+		const beforeSeq = tab.blockedSeq;
+		const rect = await this.evaluateValue(
+			tab,
+			`(() => {
+				const el = document.querySelector('[data-hiena-ref="${escapeAttr(ref)}"]');
+				if (!el) return null;
+				el.scrollIntoView({ block: "center", inline: "center" });
+				const r = el.getBoundingClientRect();
+				return { x: r.left + r.width / 2, y: r.top + r.height / 2, visible: r.width > 0 && r.height > 0 };
+			})()`,
+		);
+		if (!isRecord(rect) || !isFiniteNumber(rect.x) || !isFiniteNumber(rect.y) || rect.visible !== true) {
+			throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
+		}
+		const cdp = this.requireCdp();
+		await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y }, tab.sessionId);
+		await cdp.send(
+			"Input.dispatchMouseEvent",
+			{ type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 },
+			tab.sessionId,
+		);
+		await cdp.send(
+			"Input.dispatchMouseEvent",
+			{ type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 },
+			tab.sessionId,
+		);
+		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
+		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
+		await delay(30, signal);
+		const after = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: after.url, title: after.title, navigated: after.url !== before.url };
+	}
+
+	/** Types text into an input/textarea/contenteditable element from the latest snapshot. */
+	async type(
+		tabId: string,
+		ref: string,
+		text: string,
+		mode: "replace" | "append",
+	): Promise<{ tab: string; url: string }> {
+		const tab = this.requireTab(tabId);
+		this.requireRef(tab, ref);
+		const selector = `[data-hiena-ref="${escapeAttr(ref)}"]`;
+		const focused = await this.evaluateValue(
+			tab,
+			`(() => {
+				const el = document.querySelector(${JSON.stringify(selector)});
+				if (!el) return false;
+				el.focus();
+				const isField = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+				if (${JSON.stringify(mode)} === "replace") {
+					if (isField) el.select();
+					else if (el.isContentEditable) {
+						const range = document.createRange();
+						range.selectNodeContents(el);
+						const sel = window.getSelection();
+						if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+					} else if (typeof el.select === "function") el.select();
+				} else {
+					if (isField) {
+						const len = el.value.length;
+						el.setSelectionRange(len, len);
+					} else if (el.isContentEditable) {
+						const range = document.createRange();
+						range.selectNodeContents(el);
+						range.collapse(false);
+						const sel = window.getSelection();
+						if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+					}
+				}
+				return true;
+			})()`,
+		);
+		if (focused !== true) throw new HienaError("ref_stale", `Element ref is stale: ${ref}`);
+		const cdp = this.requireCdp();
+		await cdp.send("Input.insertText", { text }, tab.sessionId);
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url };
+	}
+
+	/** Sends a key or key chord to the focused page element. */
+	async press(
+		tabId: string,
+		keySpec: string,
+		signal?: AbortSignal,
+	): Promise<{ tab: string; url: string; title: string }> {
+		const tab = this.requireTab(tabId);
+		const parsed = parseKeySpec(keySpec);
+		const beforeSeq = tab.blockedSeq;
+		const cdp = this.requireCdp();
+		const base = {
+			modifiers: parsed.modifiers,
+			key: parsed.key,
+			code: parsed.code,
+			windowsVirtualKeyCode: parsed.keyCode,
+			nativeVirtualKeyCode: parsed.keyCode,
+			...(parsed.text === undefined ? {} : { text: parsed.text }),
+		};
+		await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base }, tab.sessionId);
+		await cdp.send(
+			"Input.dispatchKeyEvent",
+			{
+				type: "keyUp",
+				modifiers: parsed.modifiers,
+				key: parsed.key,
+				code: parsed.code,
+				windowsVirtualKeyCode: parsed.keyCode,
+			},
+			tab.sessionId,
+		);
+		const blocked = await this.waitForBlockedAfter(tab, beforeSeq, 100, signal);
+		if (blocked !== null) throw scopeDeniedFromBlocked(blocked);
+		const info = await this.readPageInfo(tab);
+		return { tab: tab.tabId, url: info.url, title: info.title };
+	}
+
+	/** Scrolls the page. */
+	async scroll(tabId: string, direction: "down" | "up" | "top" | "bottom", amount?: number): Promise<{ tab: string }> {
+		const tab = this.requireTab(tabId);
+		await this.evaluateValue(
+			tab,
+			`(() => {
+				const amount = ${JSON.stringify(amount ?? null)};
+				const direction = ${JSON.stringify(direction)};
+				if (direction === "top") window.scrollTo(0, 0);
+				else if (direction === "bottom") window.scrollTo(0, document.documentElement.scrollHeight);
+				else window.scrollBy(0, (direction === "down" ? 1 : -1) * (amount === null ? window.innerHeight : amount));
+				return true;
+			})()`,
+		);
+		return { tab: tab.tabId };
+	}
+
+	/** Waits for a page condition, returning whether it was satisfied before the timeout. */
+	async wait(tabId: string, spec: WaitForSpec, timeoutMs: number, signal?: AbortSignal): Promise<WaitResult> {
+		const tab = this.requireTab(tabId);
+		const startedAt = Date.now();
+		if (spec.for.kind === "user") {
+			const satisfied = await this.waitForUser(tab, timeoutMs, signal);
+			return { satisfied, waitedMs: Date.now() - startedAt };
+		}
+		const deadline = startedAt + timeoutMs;
+		for (;;) {
+			throwIfAborted(signal);
+			let done = false;
+			if (spec.for.kind === "load") {
+				const value = await this.evaluateValue(tab, "document.readyState === 'complete'").catch(() => false);
+				done = value === true;
+			} else if (spec.for.kind === "selector") {
+				const state = spec.for.state ?? "present";
+				const selector = spec.for.selector;
+				const expression = `(() => {
+					const el = document.querySelector(${JSON.stringify(selector)});
+					if (${JSON.stringify(state)} === "present") return !!el;
+					if (${JSON.stringify(state)} === "removed") return !el;
+					if (!el) return false;
+					const r = el.getBoundingClientRect();
+					const s = getComputedStyle(el);
+					return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+				})()`;
+				try {
+					const value = await this.evaluateValue(tab, expression);
+					done = value === true;
+				} catch (error) {
+					if (error instanceof HienaError && error.message.includes("Invalid")) throw error;
+					done = false;
+				}
+			} else if (spec.for.kind === "network_idle") {
+				const idleMs = spec.for.idleMs ?? 500;
+				done = tab.inFlight.size === 0 && Date.now() - tab.lastNetworkActivity >= idleMs;
+			}
+			if (done) return { satisfied: true, waitedMs: Date.now() - startedAt };
+			if (Date.now() >= deadline) return { satisfied: false, waitedMs: Date.now() - startedAt };
+			await delay(Math.min(50, Math.max(1, deadline - Date.now())), signal);
+		}
+	}
+
+	private async waitForUser(tab: TabState, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+		return await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const finish = (value: boolean) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				tab.userWaiters.delete(onResume);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(value);
+			};
+			const onResume = () => finish(true);
+			const onAbort = () => finish(false);
+			const timer = setTimeout(() => finish(false), timeoutMs);
+			tab.userWaiters.add(onResume);
+			if (signal !== undefined) {
+				if (signal.aborted) {
+					finish(false);
+					return;
+				}
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+		});
+	}
+
+	/** Releases every parked `browser_wait` with `for.kind: "user"`. */
+	resumeUserWait(): number {
+		let resumed = 0;
+		for (const tab of this.tabs.values()) {
+			for (const waiter of [...tab.userWaiters]) {
+				waiter();
+				resumed++;
+			}
+		}
+		return resumed;
+	}
+
+	/** Captures a PNG screenshot of the viewport or full page. */
+	async screenshot(
+		tabId: string,
+		scope: "viewport" | "page",
+	): Promise<{ png: Buffer; width: number; height: number }> {
+		const tab = this.requireTab(tabId);
+		const cdp = this.requireCdp();
+		const result = await cdp.send(
+			"Page.captureScreenshot",
+			{ format: "png", fromSurface: true, captureBeyondViewport: scope === "page" },
+			tab.sessionId,
+			60000,
+		);
+		const data = expectString(result, "data");
+		const metrics = await cdp
+			.send("Page.getLayoutMetrics", {}, tab.sessionId)
+			.catch(() => ({}) as Record<string, unknown>);
+		const contentSize = isRecord(metrics.cssContentSize)
+			? metrics.cssContentSize
+			: isRecord(metrics.contentSize)
+				? metrics.contentSize
+				: null;
+		const viewport = isRecord(metrics.cssVisualViewport)
+			? metrics.cssVisualViewport
+			: isRecord(metrics.visualViewport)
+				? metrics.visualViewport
+				: isRecord(metrics.layoutViewport)
+					? metrics.layoutViewport
+					: null;
+		const chosen = scope === "page" ? contentSize : viewport;
+		const rawWidth = chosen === null ? undefined : (chosen.width ?? chosen.clientWidth);
+		const rawHeight = chosen === null ? undefined : (chosen.height ?? chosen.clientHeight);
+		return {
+			png: Buffer.from(data, "base64"),
+			width: isFiniteNumber(rawWidth) ? Math.round(rawWidth) : 0,
+			height: isFiniteNumber(rawHeight) ? Math.round(rawHeight) : 0,
+		};
+	}
+
+	/** Returns buffered console entries after a sequence number. */
+	console(
+		tabId: string,
+		afterSeq: number,
+		limit: number,
+	): { entries: ConsoleEntry[]; nextSeq: number; truncated: boolean } {
+		const tab = this.requireTab(tabId);
+		const filtered = tab.consoleEntries.filter((entry) => entry.seq > afterSeq);
+		const entries = filtered.slice(0, limit).map((entry) => ({ ...entry }));
+		const truncated = filtered.length > limit;
+		const last = tab.consoleEntries.at(-1);
+		return { entries, nextSeq: last?.seq ?? afterSeq, truncated };
+	}
+
+	/** Closes one tab. */
+	async closeTab(tabId: string): Promise<{ closed: true }> {
+		const tab = this.requireTab(tabId);
+		const cdp = this.requireCdp();
+		await cdp.send("Target.closeTarget", { targetId: tab.targetId }).catch(() => undefined);
+		this.removeTab(tabId);
+		return { closed: true };
+	}
+
+	/** Sends a request from a tab's page context with the browser's live credentials. */
+	async sendInTab(tabId: string, request: TabRequestSpec): Promise<{ flowId: string }> {
+		const tab = this.requireTab(tabId);
+		const startedAt = Date.now();
+		const minStartedAt = startedAt - 100;
+		const pageRequest = {
+			method: request.method,
+			url: request.url,
+			headers: request.headers,
+			bodyBase64: request.body === null ? null : request.body.toString("base64"),
+			redirect: request.redirects === "follow" ? "follow" : "manual",
+		};
+		const expression = `(async () => {
+			const args = ${JSON.stringify(pageRequest)};
+			try {
+				const init = { method: args.method, headers: args.headers, credentials: "include", redirect: args.redirect };
+				if (args.bodyBase64 !== null && args.method !== "GET" && args.method !== "HEAD") {
+					const binary = atob(args.bodyBase64);
+					const bytes = new Uint8Array(binary.length);
+					for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+					init.body = bytes;
+				}
+				const res = await fetch(args.url, init);
+				await res.arrayBuffer();
+				return { ok: true, status: res.status };
+			} catch (error) {
+				return { ok: false, error: String(error) };
+			}
+		})()`;
+		const cdp = this.requireCdp();
+		const evaluated = await cdp.send(
+			"Runtime.evaluate",
+			{ expression, awaitPromise: true, returnByValue: true },
+			tab.sessionId,
+			request.timeoutMs,
+		);
+		const value = evaluated.result;
+		if (!isRecord(value)) throw new HienaError("internal", "Browser fetch returned an unexpected result");
+		if (value.ok !== true) {
+			const errorText = typeof value.error === "string" ? value.error : "browser fetch failed";
+			const lateFlow = await this.waitForCapturedFlow(tab.tabId, request.method, request.url, minStartedAt, 200);
+			if (lateFlow !== null) return { flowId: lateFlow };
+			throw new HienaError("internal", `Browser fetch failed: ${errorText}`);
+		}
+		const flowId = await this.waitForCapturedFlow(
+			tab.tabId,
+			request.method,
+			request.url,
+			minStartedAt,
+			Math.min(request.timeoutMs, 10000),
+		);
+		if (flowId === null) throw new HienaError("internal", "Browser fetch completed but no flow was captured");
+		return { flowId };
+	}
+
+	/** Resolves with the flow id of a captured flow matching the request, or null on timeout. */
+	private waitForCapturedFlow(
+		tabId: string,
+		method: string,
+		url: string,
+		minStartedAt: number,
+		timeoutMs: number,
+	): Promise<string | null> {
+		let normalizedUrl = url;
+		try {
+			normalizedUrl = new URL(url).toString();
+		} catch {
+			// keep raw
+		}
+		for (let index = this.recentFlows.length - 1; index >= 0; index--) {
+			const flow = this.recentFlows[index];
+			if (flow === undefined) continue;
+			if (
+				flow.tabId === tabId &&
+				flow.method.toUpperCase() === method.toUpperCase() &&
+				flow.url === normalizedUrl &&
+				flow.startedAt >= minStartedAt
+			) {
+				return Promise.resolve(flow.flowId);
+			}
+		}
+		return new Promise<string | null>((resolve) => {
+			const waiter: FlowWaiter = {
+				tabId,
+				method: method.toUpperCase(),
+				url: normalizedUrl,
+				minStartedAt,
+				resolve: (flowId) => {
+					clearTimeout(timer);
+					this.flowWaiters.delete(waiter);
+					resolve(flowId);
+				},
+			};
+			const timer = setTimeout(() => waiter.resolve(null), timeoutMs);
+			this.flowWaiters.add(waiter);
+		});
+	}
+
+	/** Awaits all queued flow capture writes. */
+	async flushCaptures(): Promise<void> {
+		await this.captureChain;
+	}
+
+	/** Closes Chrome and releases resources. */
+	async close(): Promise<void> {
+		const cdp = this.cdp;
+		this.markClosed("Browser closed");
+		if (cdp !== null) await cdp.close();
+	}
+
+	private markClosed(reason: string): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.exitReason = reason;
+		for (const waiter of this.flowWaiters) waiter.resolve(null);
+		this.flowWaiters.clear();
+		for (const tab of this.tabs.values()) {
+			for (const waiter of tab.userWaiters) waiter();
+			tab.userWaiters.clear();
+		}
+		for (const listener of [...this.closeListeners]) listener(reason);
+		this.closeListeners.clear();
+		this.tabs.clear();
+		this.tabsBySession.clear();
+	}
+
+	private requireCdp(): CdpConnection {
+		if (this.cdp === null || this.closed || this.cdp.isClosed) {
+			throw new HienaError(
+				"browser_unavailable",
+				this.exitReason || this.cdp?.closedReason || "Browser is not running",
+			);
+		}
+		return this.cdp;
+	}
+
+	private removeTab(tabId: string): void {
+		const tab = this.tabs.get(tabId);
+		if (tab === undefined) return;
+		this.tabs.delete(tabId);
+		this.tabsBySession.delete(tab.sessionId);
+		if (this.activeTabId === tabId) this.activeTabId = [...this.tabs.keys()].at(-1) ?? null;
+		for (const waiter of tab.userWaiters) waiter();
+		tab.userWaiters.clear();
+	}
+
+	private requireRef(tab: TabState, ref: string): void {
+		if (tab.snapshot === null || !tab.snapshot.refs.has(ref)) {
+			throw new HienaError("ref_stale", `Element ref is stale or unknown: ${ref}; take a new snapshot`);
+		}
+	}
+
+	private async evaluateValue(tab: TabState, expression: string): Promise<unknown> {
+		const cdp = this.requireCdp();
+		const result = await cdp.send(
+			"Runtime.evaluate",
+			{ expression, awaitPromise: true, returnByValue: true },
+			tab.sessionId,
+		);
+		if (result.exceptionDetails !== undefined && result.exceptionDetails !== null) {
+			const details = result.exceptionDetails as Record<string, unknown>;
+			const exception = isRecord(details.exception) ? details.exception : null;
+			const text =
+				exception !== null && typeof exception.description === "string"
+					? exception.description
+					: typeof details.text === "string"
+						? details.text
+						: "Page script error";
+			throw new HienaError("internal", `Page evaluation failed: ${text.slice(0, 300)}`);
+		}
+		const remote = result.result;
+		if (!isRecord(remote)) return undefined;
+		if ("value" in remote) return remote.value;
+		return undefined;
+	}
+
+	private async readPageInfo(tab: TabState): Promise<{ url: string; title: string }> {
+		try {
+			const value = await this.evaluateValue(tab, "({ url: location.href, title: document.title })");
+			if (isRecord(value)) {
+				const url = typeof value.url === "string" ? value.url : tab.url;
+				const title = typeof value.title === "string" ? value.title : tab.title;
+				tab.url = url;
+				tab.title = title;
+				return { url, title };
+			}
+		} catch {
+			// A tab mid-navigation or closed can reject evaluation; fall back to the last known values.
+		}
+		return { url: tab.url, title: tab.title };
+	}
+
+	private addPageEventWaiter(tab: TabState, event: string): PageEventWaiter {
+		const waiter: PageEventWaiter = { events: new Set([event]), resolve: () => {} };
+		tab.pageEventWaiters.add(waiter);
+		return waiter;
+	}
+
+	private async waitForPageEvent(
+		tab: TabState,
+		waiter: PageEventWaiter,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		return await new Promise<void>((resolve, reject) => {
+			let settled = false;
+			waiter.resolve = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+				tab.pageEventWaiters.delete(waiter);
+				resolve();
+			};
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				tab.pageEventWaiters.delete(waiter);
+				reject(abortError());
+			};
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
+				tab.pageEventWaiters.delete(waiter);
+				resolve();
+			}, timeoutMs);
+			if (signal !== undefined) {
+				if (signal.aborted) {
+					onAbort();
+					return;
+				}
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+		});
+	}
+
+	private waitForBlockedAfter(
+		tab: TabState,
+		afterSeq: number,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<BlockedNavigation | null> {
+		const existing = tab.blockedEvents.find((event) => event.seq > afterSeq);
+		if (existing !== undefined) return Promise.resolve(existing);
+		return new Promise<BlockedNavigation | null>((resolve) => {
+			let settled = false;
+			const finish = (event: BlockedNavigation | null) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				tab.blockedWaiters.delete(check);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(event);
+			};
+			const check = () => {
+				const found = tab.blockedEvents.find((event) => event.seq > afterSeq);
+				if (found !== undefined) finish(found);
+			};
+			const onAbort = () => finish(null);
+			const timer = setTimeout(() => finish(null), timeoutMs);
+			tab.blockedWaiters.add(check);
+			if (signal !== undefined) {
+				if (signal.aborted) {
+					finish(null);
+					return;
+				}
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			check();
+		});
+	}
+
+	private recordBlocked(tab: TabState, url: string, reason: ScopeDenyReason, message: string): void {
+		tab.blockedSeq += 1;
+		tab.blockedEvents.push({ seq: tab.blockedSeq, url, reason, message, at: Date.now() });
+		if (tab.blockedEvents.length > 50) tab.blockedEvents.shift();
+		for (const waiter of [...tab.blockedWaiters]) waiter();
+	}
+
+	private onCdpEvent(event: CdpEvent): void {
+		if (event.sessionId !== undefined) {
+			const tab = this.tabsBySession.get(event.sessionId);
+			if (tab !== undefined) this.onTabEvent(tab, event);
+			return;
+		}
+		if (event.method === "Target.targetDestroyed") {
+			const targetId = event.params.targetId;
+			if (typeof targetId === "string") {
+				for (const tab of this.tabs.values()) {
+					if (tab.targetId === targetId) this.removeTab(tab.tabId);
+				}
+			}
+		}
+	}
+
+	private onTabEvent(tab: TabState, event: CdpEvent): void {
+		const params = event.params;
+		switch (event.method) {
+			case "Network.requestWillBeSent":
+				this.onRequestWillBeSent(tab, params);
+				break;
+			case "Network.requestWillBeSentExtraInfo":
+				this.onRequestExtraInfo(tab, params);
+				break;
+			case "Network.responseReceived":
+				this.onResponseReceived(tab, params);
+				break;
+			case "Network.responseReceivedExtraInfo":
+				this.onResponseExtraInfo(tab, params);
+				break;
+			case "Network.loadingFinished":
+				this.onLoadingFinished(tab, params);
+				break;
+			case "Network.loadingFailed":
+				this.onLoadingFailed(tab, params);
+				break;
+			case "Page.frameNavigated":
+				this.onFrameNavigated(tab, params);
+				break;
+			case "Page.loadEventFired":
+				this.firePageEvent(tab, "load");
+				break;
+			case "Page.domContentEventFired":
+				this.firePageEvent(tab, "domcontentloaded");
+				break;
+			case "Runtime.consoleAPICalled":
+				this.onConsoleApi(tab, params);
+				break;
+			case "Runtime.exceptionThrown":
+				this.onExceptionThrown(tab, params);
+				break;
+			case "Log.entryAdded":
+				this.onLogEntry(tab, params);
+				break;
+			case "Fetch.requestPaused":
+				void this.onFetchPaused(tab, params);
+				break;
+			default:
+				break;
+		}
+	}
+
+	private onRequestWillBeSent(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const request = isRecord(params.request) ? params.request : null;
+		if (requestId === null || request === null) return;
+		const redirectResponse = isRecord(params.redirectResponse) ? params.redirectResponse : null;
+		if (redirectResponse !== null) {
+			const previous = tab.pending.get(requestId);
+			if (previous !== undefined) {
+				tab.pending.delete(requestId);
+				this.finalizePending(
+					tab,
+					previous,
+					{
+						status: numberOrNull(redirectResponse.status) ?? 0,
+						headers: headerPairsFromObject(redirectResponse.headers),
+						mime: typeof redirectResponse.mimeType === "string" ? redirectResponse.mimeType : null,
+						bodyUnavailable: true,
+					},
+					null,
+				);
+			}
+		}
+		const url = typeof request.url === "string" ? request.url : "";
+		const method = typeof request.method === "string" ? request.method.toUpperCase() : "GET";
+		if (!isHttpUrl(url)) return;
+		const postData = typeof request.postData === "string" ? Buffer.from(request.postData, "utf8") : null;
+		tab.pending.set(requestId, {
+			requestId,
+			startedAt: Date.now(),
+			method,
+			url,
+			headers: headerPairsFromObject(request.headers),
+			body: postData,
+			extraRequestHeaders: null,
+			responseStatus: null,
+			responseHeaders: null,
+			responseExtraHeaders: null,
+			responseMime: null,
+			responseHttpVersion: null,
+		});
+		tab.inFlight.add(requestId);
+		tab.lastNetworkActivity = Date.now();
+	}
+
+	private onRequestExtraInfo(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		if (requestId === null) return;
+		const pending = tab.pending.get(requestId);
+		if (pending === undefined) return;
+		pending.extraRequestHeaders = headerPairsFromObject(params.headers);
+	}
+
+	private onResponseReceived(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const response = isRecord(params.response) ? params.response : null;
+		if (requestId === null || response === null) return;
+		const pending = tab.pending.get(requestId);
+		if (pending === undefined) return;
+		if (tab.blockedNetworkIds.has(requestId)) {
+			tab.pending.delete(requestId);
+			return;
+		}
+		pending.responseStatus = numberOrNull(response.status);
+		pending.responseHeaders = headerPairsFromObject(response.headers);
+		pending.responseMime = typeof response.mimeType === "string" ? response.mimeType : null;
+		pending.responseHttpVersion = typeof response.protocol === "string" ? response.protocol.toUpperCase() : null;
+		tab.lastNetworkActivity = Date.now();
+	}
+
+	private onResponseExtraInfo(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		if (requestId === null) return;
+		const pending = tab.pending.get(requestId);
+		if (pending === undefined) return;
+		pending.responseExtraHeaders = headerPairsFromObject(params.headers);
+		if (pending.responseStatus === null) pending.responseStatus = numberOrNull(params.statusCode);
+	}
+
+	private onLoadingFinished(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		if (requestId === null) return;
+		tab.inFlight.delete(requestId);
+		tab.lastNetworkActivity = Date.now();
+		const pending = tab.pending.get(requestId);
+		if (pending === undefined) return;
+		tab.pending.delete(requestId);
+		if (tab.blockedNetworkIds.has(requestId)) {
+			tab.blockedNetworkIds.delete(requestId);
+			return;
+		}
+		if (pending.responseStatus === null) return;
+		const responseForRecord = {
+			status: pending.responseStatus,
+			httpVersion: pending.responseHttpVersion,
+			mime: pending.responseMime,
+			headers: mergeHeaders(pending.responseHeaders ?? [], pending.responseExtraHeaders ?? []),
+			bodyUnavailable: false,
+		};
+		const cdp = this.cdp;
+		if (cdp === null) return;
+		void cdp
+			.send("Network.getResponseBody", { requestId }, tab.sessionId, 15000)
+			.then((bodyResult) => {
+				const bodyText = typeof bodyResult.body === "string" ? bodyResult.body : null;
+				const base64 = bodyResult.base64Encoded === true;
+				const body =
+					bodyText === null ? null : base64 ? Buffer.from(bodyText, "base64") : Buffer.from(bodyText, "utf8");
+				this.finalizePending(
+					tab,
+					pending,
+					{
+						...responseForRecord,
+						...(body === null ? { bodyUnavailable: true } : { body, bodySize: body.length }),
+					},
+					null,
+				);
+			})
+			.catch(() => {
+				this.finalizePending(tab, pending, { ...responseForRecord, bodyUnavailable: true }, null);
+			});
+	}
+
+	private onLoadingFailed(tab: TabState, params: Record<string, unknown>): void {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		if (requestId === null) return;
+		tab.inFlight.delete(requestId);
+		tab.lastNetworkActivity = Date.now();
+		const pending = tab.pending.get(requestId);
+		tab.pending.delete(requestId);
+		if (pending === undefined) return;
+		if (tab.blockedNetworkIds.has(requestId)) {
+			tab.blockedNetworkIds.delete(requestId);
+			return;
+		}
+		const errorText = typeof params.errorText === "string" ? params.errorText : "network error";
+		const errorCode = mapCdpNetworkError(errorText);
+		this.finalizePending(tab, pending, null, { code: errorCode, message: errorText });
+	}
+
+	private finalizePending(
+		tab: TabState,
+		pending: PendingRequest,
+		response: ExchangeResponseInput | null,
+		error: { code: string; message: string } | null,
+	): void {
+		const requestHeaders = mergeHeaders(pending.headers, pending.extraRequestHeaders ?? []);
+		const capture: BrowserCapturedFlow = {
+			tabId: tab.tabId,
+			startedAt: pending.startedAt,
+			durationMs: Math.max(0, Date.now() - pending.startedAt),
+			request: {
+				method: pending.method,
+				url: pending.url,
+				httpVersion: null,
+				headers: requestHeaders,
+				body: pending.body,
+				...(pending.body === null ? {} : { bodySize: pending.body.length }),
+				bodyTruncated: false,
+			},
+			response,
+			error,
+		};
+		const sink = this.options.onFlow;
+		if (sink === undefined) return;
+		this.captureChain = this.captureChain
+			.then(async () => {
+				const flowId = await sink(capture);
+				this.recentFlows.push({
+					flowId,
+					tabId: capture.tabId,
+					method: capture.request.method.toUpperCase(),
+					url: normalizeUrlForMatch(capture.request.url),
+					startedAt: capture.startedAt,
+				});
+				if (this.recentFlows.length > 200) this.recentFlows.shift();
+				for (const waiter of [...this.flowWaiters]) {
+					if (
+						waiter.tabId === capture.tabId &&
+						waiter.method === capture.request.method.toUpperCase() &&
+						waiter.url === normalizeUrlForMatch(capture.request.url) &&
+						capture.startedAt >= waiter.minStartedAt
+					) {
+						waiter.resolve(flowId);
+					}
+				}
+			})
+			.catch(() => {
+				// Capture failures should not crash the browser controller; the service audits them elsewhere.
+			});
+	}
+
+	private onFrameNavigated(tab: TabState, params: Record<string, unknown>): void {
+		const frame = isRecord(params.frame) ? params.frame : null;
+		if (frame === null) return;
+		const parentId = frame.parentId;
+		if (parentId === undefined || parentId === null) {
+			if (typeof frame.url === "string") tab.url = frame.url;
+		}
+	}
+
+	private firePageEvent(tab: TabState, event: string): void {
+		for (const waiter of [...tab.pageEventWaiters]) {
+			if (waiter.events.has(event)) waiter.resolve();
+		}
+	}
+
+	private onConsoleApi(tab: TabState, params: Record<string, unknown>): void {
+		const type = typeof params.type === "string" ? params.type : "log";
+		const level = mapConsoleType(type);
+		const args = Array.isArray(params.args) ? params.args : [];
+		const text = args.map((arg) => formatRemoteObject(arg)).join(" ");
+		const stackTrace = isRecord(params.stackTrace) ? params.stackTrace : null;
+		const frame =
+			stackTrace !== null && Array.isArray(stackTrace.callFrames) && isRecord(stackTrace.callFrames[0])
+				? stackTrace.callFrames[0]
+				: null;
+		this.pushConsole(tab, level, text, frame);
+	}
+
+	private onExceptionThrown(tab: TabState, params: Record<string, unknown>): void {
+		const details = isRecord(params.exceptionDetails) ? params.exceptionDetails : null;
+		if (details === null) return;
+		const exception = isRecord(details.exception) ? details.exception : null;
+		const text =
+			exception !== null && typeof exception.description === "string"
+				? exception.description
+				: typeof details.text === "string"
+					? details.text
+					: "Uncaught exception";
+		this.pushConsole(tab, "error", text, details);
+	}
+
+	private onLogEntry(tab: TabState, params: Record<string, unknown>): void {
+		const entry = isRecord(params.entry) ? params.entry : null;
+		if (entry === null) return;
+		const text = typeof entry.text === "string" ? entry.text : "";
+		const levelRaw = typeof entry.level === "string" ? entry.level : "info";
+		const level: ConsoleEntry["level"] = levelRaw === "error" ? "error" : levelRaw === "warning" ? "warn" : "info";
+		const url = typeof entry.url === "string" ? entry.url : undefined;
+		const line = isFiniteNumber(entry.lineNumber) ? Math.round(entry.lineNumber) : undefined;
+		this.pushConsole(tab, level, text, { url, lineNumber: line });
+	}
+
+	private pushConsole(
+		tab: TabState,
+		level: ConsoleEntry["level"],
+		textInput: string,
+		frame: Record<string, unknown> | null,
+	): void {
+		const text = textInput.length > 4096 ? `${textInput.slice(0, 4096)}…` : textInput;
+		const entry: ConsoleEntry = { seq: tab.nextConsoleSeq++, level, text };
+		if (frame !== null) {
+			const url = typeof frame.url === "string" ? frame.url : undefined;
+			if (url !== undefined && url !== "") entry.url = url;
+			if (isFiniteNumber(frame.lineNumber)) entry.line = Math.round(frame.lineNumber) + 1;
+		}
+		tab.consoleEntries.push(entry);
+		if (tab.consoleEntries.length > LIMITS.consoleEntriesStored) tab.consoleEntries.shift();
+	}
+
+	private async onFetchPaused(tab: TabState, params: Record<string, unknown>): Promise<void> {
+		const requestId = typeof params.requestId === "string" ? params.requestId : null;
+		const request = isRecord(params.request) ? params.request : null;
+		if (requestId === null || request === null) return;
+		const url = typeof request.url === "string" ? request.url : "";
+		const method = typeof request.method === "string" ? request.method.toUpperCase() : "GET";
+		const networkId = typeof params.networkId === "string" ? params.networkId : requestId;
+		let allowed = false;
+		let denied: { reason: ScopeDenyReason; message: string } | null = null;
+		try {
+			const check = await this.options.checkNavigation(url, method);
+			if (check.kind === "allowed") {
+				allowed = true;
+			} else if (check.kind === "denied") {
+				denied = { reason: check.reason, message: check.message };
+			} else {
+				denied = { reason: "not_in_scope", message: check.message };
+			}
+		} catch (error) {
+			denied = { reason: "not_in_scope", message: error instanceof Error ? error.message : String(error) };
+		}
+		const cdp = this.cdp;
+		if (cdp === null || this.closed) return;
+		if (allowed) {
+			await cdp.send("Fetch.continueRequest", { requestId }, tab.sessionId).catch(() => undefined);
+			return;
+		}
+		tab.blockedNetworkIds.add(requestId);
+		tab.blockedNetworkIds.add(networkId);
+		tab.pending.delete(requestId);
+		tab.pending.delete(networkId);
+		const info = denied ?? { reason: "not_in_scope" as ScopeDenyReason, message: "Navigation blocked by scope" };
+		this.recordBlocked(tab, url, info.reason, info.message);
+		await cdp
+			.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, tab.sessionId)
+			.catch(() => undefined);
+	}
+}
+
+function scopeDeniedFromBlocked(blocked: BlockedNavigation): HienaError {
+	return new HienaError("scope_denied", blocked.message, {
+		reason: blocked.reason,
+		url: blocked.url,
+		blockedUrl: blocked.url,
+	});
+}
+
+function expectString(record: Record<string, unknown>, key: string): string {
+	const value = record[key];
+	if (typeof value !== "string") throw new HienaError("browser_unavailable", `CDP response missing ${key}`);
+	return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function numberOrNull(value: unknown): number | null {
+	return isFiniteNumber(value) ? value : null;
+}
+
+function headerPairsFromObject(value: unknown): HeaderPair[] {
+	if (!isRecord(value)) return [];
+	const pairs: HeaderPair[] = [];
+	for (const [name, item] of Object.entries(value)) {
+		if (typeof item === "string") pairs.push([name, item]);
+	}
+	return pairs;
+}
+
+function mergeHeaders(base: HeaderPair[], extra: HeaderPair[]): HeaderPair[] {
+	if (extra.length === 0) return base;
+	const mappedExtra: HeaderPair[] = [];
+	const extraNames = new Set<string>();
+	for (const [name, value] of extra) {
+		if (name.startsWith(":")) {
+			if (name === ":authority" && !extraNames.has("host")) {
+				extraNames.add("host");
+				mappedExtra.push(["Host", value]);
+			}
+			continue;
+		}
+		extraNames.add(name.toLowerCase());
+		mappedExtra.push([name, value]);
+	}
+	const filtered = base.filter(([name]) => !extraNames.has(name.toLowerCase()));
+	return [...filtered, ...mappedExtra];
+}
+
+function isHttpUrl(raw: string): boolean {
+	return raw.startsWith("http://") || raw.startsWith("https://");
+}
+
+function normalizeUrlForMatch(raw: string): string {
+	try {
+		return new URL(raw).toString();
+	} catch {
+		return raw;
+	}
+}
+
+function mapCdpNetworkError(errorText: string): string {
+	if (errorText.includes("NAME_NOT_RESOLVED") || errorText.includes("DNS")) return "dns_failure";
+	if (errorText.includes("CONNECTION_REFUSED")) return "connection_refused";
+	if (errorText.includes("CONNECTION_RESET") || errorText.includes("EMPTY_RESPONSE")) return "connection_reset";
+	if (errorText.includes("TIMED_OUT") || errorText.includes("TIMEOUT")) return "timeout";
+	if (errorText.includes("CERT_") || errorText.includes("SSL_") || errorText.includes("TLS")) return "tls_failure";
+	return "protocol_error";
+}
+
+function mapConsoleType(type: string): ConsoleEntry["level"] {
+	if (type === "warning") return "warn";
+	if (type === "error" || type === "assert") return "error";
+	if (type === "info") return "info";
+	if (type === "debug" || type === "trace") return "debug";
+	return "log";
+}
+
+function formatRemoteObject(value: unknown): string {
+	if (isRecord(value)) {
+		if ("value" in value) {
+			const item = value.value;
+			if (typeof item === "string") return item;
+			if (item === null || typeof item === "number" || typeof item === "boolean") return String(item);
+			try {
+				return JSON.stringify(item).slice(0, 1000);
+			} catch {
+				return String(item);
+			}
+		}
+		if (typeof value.unserializableValue === "string") return value.unserializableValue;
+		if (typeof value.description === "string") return value.description;
+		if (typeof value.type === "string") return value.type;
+	}
+	return String(value);
+}
+
+function escapeAttr(value: string): string {
+	return value.replace(/["\\]/g, "");
+}
+
+function parseKeySpec(spec: string): { key: string; code: string; keyCode: number; modifiers: number; text?: string } {
+	const parts = spec.split("+").map((part) => part.trim());
+	const keyToken = parts.pop();
+	if (keyToken === undefined || keyToken === "") throw new HienaError("invalid_arguments", `Invalid key: ${spec}`);
+	let modifiers = 0;
+	for (const part of parts) {
+		const lower = part.toLowerCase();
+		if (lower === "mod") modifiers |= process.platform === "darwin" ? 4 : 2;
+		else if (lower === "ctrl" || lower === "control") modifiers |= 2;
+		else if (lower === "alt" || lower === "option") modifiers |= 1;
+		else if (lower === "shift") modifiers |= 8;
+		else throw new HienaError("invalid_arguments", `Unsupported modifier in key chord: ${part}`);
+	}
+	const named = KEY_DEFINITIONS[keyToken];
+	if (named !== undefined) {
+		return {
+			key: named.key,
+			code: named.code,
+			keyCode: named.keyCode,
+			modifiers,
+			...(named.text === undefined ? {} : { text: named.text }),
+		};
+	}
+	if (/^[a-zA-Z]$/.test(keyToken)) {
+		const upper = keyToken.toUpperCase();
+		const shift = (modifiers & 8) !== 0;
+		return {
+			key: shift ? upper : keyToken.toLowerCase(),
+			code: `Key${upper}`,
+			keyCode: upper.charCodeAt(0),
+			modifiers,
+			...(shift ? { text: upper } : {}),
+		};
+	}
+	throw new HienaError("invalid_arguments", `Unsupported key: ${keyToken}`);
+}
+
+function abortError(): Error {
+	const error = new Error("Aborted");
+	error.name = "AbortError";
+	return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+	if (signal?.aborted === true) throw abortError();
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		if (signal?.aborted === true) {
+			reject(abortError());
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(abortError());
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}

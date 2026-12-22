@@ -4,8 +4,10 @@ Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). 
 Chrome, captured HTTP traffic, scope-checked request replay and diffing, evidence capture, and findings that need
 a reproducible validation before they count as verified.
 
-Status (2026-12-21): design phase. No Hiena code exists yet. The documents here are the binding plan and rules
-for the implementation; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
+Status (2026-12-22): phase 1 is implemented in `packages/hiena-core`, `packages/hiena-pi`, and `apps/hiena`
+(store, scope engine, guarded HTTP, dedicated Chrome/CDP, flows, replay/diff, evidence/findings/verify, audit,
+service socket, Pi extension, CLI, tests). Phases 2-6 remain planned. The documents here are the binding plan
+and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
 
 ## Reading path
 
@@ -39,18 +41,19 @@ and the agent process:
   `finding_verify` as the only way for the model to mark a finding verified.
 - **Audit**: every tool call, scope change, active request, credential use, evidence and finding transition.
 
-## Planned layout
+## Layout
 
 New work lives in fork-owned paths. Upstream packages are not renamed or restructured.
 
 ```text
-packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/proxy/HTTP, service
-  sidecars/mitmproxy/                mitmproxy addon (Python), shipped as an asset of hiena-core
-packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools
-apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, later standalone app and web UI
-extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (phase 3)
+packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP, service (phase 1)
+packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (phase 1)
+apps/hiena/                          @pi-hiena/hiena: `hiena` CLI, service entry, later standalone app and web UI (phase 1 CLI)
+extensions/hiena-chrome/             MV3 extension for personal-Chrome tab sharing (planned phase 3)
 docs/hiena/                          this documentation
 ```
+
+The mitmproxy addon for phase 2 will live under `packages/hiena-core/sidecars/mitmproxy/`.
 
 ## Ground rules
 

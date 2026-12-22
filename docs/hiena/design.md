@@ -168,8 +168,8 @@ mode scripts. Backoff on 429/503 with `Retry-After` counts against the same budg
 ### Dedicated profile (default, phase 1)
 
 - One Chrome profile per engagement under `$HIENA_HOME/profiles/<profile-id>/` (default profile id equals the
-  engagement id), launched headed by the service on demand. The user logs in manually once; cookies and storage
-  persist in the profile.
+  engagement id), launched headed by the service on demand. `HIENA_CHROME_HEADLESS=1` runs Chrome headless for
+  CI and fixture tests. The user logs in manually once; cookies and storage persist in the profile.
 - Launch flags: dedicated `--user-data-dir`, `--remote-debugging-pipe` (no TCP debugging port),
   `--no-first-run`, `--no-default-browser-check`, and `--proxy-server=http://127.0.0.1:<port>` when the proxy
   capture is enabled. Chrome is discovered at the standard macOS location or `HIENA_CHROME_PATH`; a missing or

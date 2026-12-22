@@ -1,0 +1,509 @@
+// Hiena CLI: engagement, scope, service, browser control, flows, evidence, findings, and audit.
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+	clonePolicy,
+	controlService,
+	createEngagement,
+	type Engagement,
+	type FindingSeverity,
+	type FindingStatus,
+	type FlowSearchFilter,
+	getActiveEngagementId,
+	HienaError,
+	type HienaPaths,
+	HienaService,
+	listEngagements,
+	openActiveEngagement,
+	presentEvidence,
+	presentFinding,
+	presentFlowDetails,
+	resolveHienaPaths,
+	type ScopeRule,
+	setActiveEngagement,
+	startServiceServer,
+	toHienaError,
+	validateScopePolicy,
+	writePrivateFileAtomic,
+} from "@pi-hiena/core";
+
+const USAGE = `Usage: hiena <command> [options]
+
+Commands:
+  init <name>                       Create an engagement (default-deny scope) and activate it
+  use <id>                          Set the active engagement
+  list                              List engagements
+  scope show                        Print the active engagement's scope revision and policy as JSON
+  scope add --effect <allow|deny> [--host <p>] [--scheme <s>] [--port <n>] [--path <p>] [--method <m>]
+                                    Append a rule (flags may repeat) and create a new scope revision
+  scope remove <index>              Remove rule <index> (1-based) and create a new scope revision
+  scope set --file <path|->         Replace the policy from a JSON file (or stdin)
+  scope allow-private <on|off>      Set network.allowPrivateAddresses
+  service                           Run the Hiena service in the foreground
+  browser <start|status|stop|resume>
+                                    Control the engagement browser through the running service
+  flow list [filters]               List captured flows
+  flow show <flowId>                Show one flow (redacted)
+  evidence list [filters]           List evidence records
+  finding list [filters]            List findings
+  finding show <findingId>          Show one finding
+  audit export [--out <file>]       Export audit events as JSONL
+  --help                            Show this help
+
+Flow list filters: --host, --method, --status, --source, --url-text, --limit
+Evidence list filters: --flow, --finding, --limit
+Finding list filters: --status, --severity, --text, --limit
+`;
+
+export interface CliIo {
+	stdout(text: string): void;
+	stderr(text: string): void;
+	readStdin?(): Promise<string>;
+}
+
+function defaultIo(): CliIo {
+	return {
+		stdout: (text) => process.stdout.write(text),
+		stderr: (text) => process.stderr.write(text),
+		readStdin: async () => {
+			const chunks: Buffer[] = [];
+			for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+			return Buffer.concat(chunks).toString("utf8");
+		},
+	};
+}
+
+/** Runs the CLI with argv and IO, returning the process exit code. */
+export async function runCli(argv: string[], io: CliIo = defaultIo()): Promise<number> {
+	const paths = resolveHienaPaths();
+	try {
+		return await dispatch(argv, io, paths);
+	} catch (error) {
+		const he = toHienaError(error);
+		io.stderr(`Error [${he.code}]: ${he.message}\n`);
+		return 1;
+	}
+}
+
+async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [command, ...rest] = argv;
+	if (command === undefined || command === "--help" || command === "-h" || command === "help") {
+		io.stdout(USAGE);
+		return command === undefined ? 1 : 0;
+	}
+	switch (command) {
+		case "init":
+			return await cmdInit(rest, io, paths);
+		case "use":
+			return cmdUse(rest, io, paths);
+		case "list":
+			return cmdList(io, paths);
+		case "scope":
+			return await cmdScope(rest, io, paths);
+		case "service":
+			return await cmdService(io, paths);
+		case "browser":
+			return await cmdBrowser(rest, io, paths);
+		case "flow":
+			return await cmdFlow(rest, io, paths);
+		case "evidence":
+			return await cmdEvidence(rest, io, paths);
+		case "finding":
+			return await cmdFinding(rest, io, paths);
+		case "audit":
+			return await cmdAudit(rest, io, paths);
+		default:
+			throw new HienaError("invalid_arguments", `Unknown command: ${command}\n\n${USAGE}`);
+	}
+}
+
+function writeJson(io: CliIo, value: unknown): void {
+	io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function cmdInit(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	if (args.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena init <name>");
+	const summary = createEngagement(paths, args[0] as string);
+	writeJson(io, summary);
+	return 0;
+}
+
+function cmdUse(args: string[], io: CliIo, paths: HienaPaths): number {
+	if (args.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena use <id>");
+	setActiveEngagement(paths, args[0] as string);
+	io.stdout(`Active engagement: ${args[0]}\n`);
+	return 0;
+}
+
+function cmdList(io: CliIo, paths: HienaPaths): number {
+	let active: string | null = null;
+	try {
+		active = getActiveEngagementId(paths);
+	} catch {
+		active = null;
+	}
+	writeJson(io, { active, engagements: listEngagements(paths) });
+	return 0;
+}
+
+async function withEngagement<T>(paths: HienaPaths, fn: (engagement: Engagement) => T | Promise<T>): Promise<T> {
+	const engagement = openActiveEngagement(paths);
+	try {
+		return await fn(engagement);
+	} finally {
+		engagement.close();
+	}
+}
+
+interface ParsedFlags {
+	flags: Record<string, string[]>;
+	positionals: string[];
+}
+
+function parseFlags(args: string[], knownSingle: readonly string[] = []): ParsedFlags {
+	const flags: Record<string, string[]> = {};
+	const positionals: string[] = [];
+	const single = new Set(knownSingle);
+	for (let index = 0; index < args.length; index++) {
+		const token = args[index] as string;
+		if (!token.startsWith("--")) {
+			positionals.push(token);
+			continue;
+		}
+		const eq = token.indexOf("=");
+		let key: string;
+		let value: string | undefined;
+		if (eq !== -1) {
+			key = token.slice(2, eq);
+			value = token.slice(eq + 1);
+		} else {
+			key = token.slice(2);
+			if (single.has(key)) {
+				value = args[index + 1];
+				index += 1;
+			} else {
+				const next = args[index + 1];
+				if (next !== undefined && !next.startsWith("--")) {
+					value = next;
+					index += 1;
+				} else {
+					value = "true";
+				}
+			}
+		}
+		if (value === undefined) throw new HienaError("invalid_arguments", `Missing value for --${key}`);
+		const list = flags[key] ?? [];
+		list.push(value);
+		flags[key] = list;
+	}
+	return { flags, positionals };
+}
+
+function singleFlag(parsed: ParsedFlags, key: string): string | undefined {
+	const values = parsed.flags[key];
+	if (values === undefined) return undefined;
+	if (values.length > 1) throw new HienaError("invalid_arguments", `--${key} may only be given once`);
+	return values[0];
+}
+
+async function cmdScope(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === undefined)
+		throw new HienaError("invalid_arguments", "Usage: hiena scope <show|add|remove|set|allow-private>");
+	if (sub === "show") {
+		return await withEngagement(paths, (engagement) => {
+			const { revision, policy } = engagement.currentScope();
+			writeJson(io, { revision, policy });
+			return 0;
+		});
+	}
+	if (sub === "add") {
+		const parsed = parseFlags(rest);
+		if (parsed.positionals.length > 0)
+			throw new HienaError("invalid_arguments", "Unexpected positional arguments for scope add");
+		const effect = singleFlag(parsed, "effect");
+		if (effect !== "allow" && effect !== "deny")
+			throw new HienaError("invalid_arguments", "--effect must be allow or deny");
+		const rule: ScopeRule = { effect };
+		const id = singleFlag(parsed, "id");
+		if (id !== undefined) rule.id = id;
+		const hosts = parsed.flags.host;
+		if (hosts !== undefined) rule.hosts = hosts;
+		const schemes = parsed.flags.scheme;
+		if (schemes !== undefined) {
+			for (const scheme of schemes) {
+				if (scheme !== "http" && scheme !== "https")
+					throw new HienaError("invalid_arguments", "--scheme must be http or https");
+			}
+			rule.schemes = schemes as ("http" | "https")[];
+		}
+		const ports = parsed.flags.port;
+		if (ports !== undefined) {
+			rule.ports = ports.map((value) => {
+				const port = Number(value);
+				if (!Number.isInteger(port)) throw new HienaError("invalid_arguments", `Invalid port: ${value}`);
+				return port;
+			});
+		}
+		const pathsFlag = parsed.flags.path;
+		if (pathsFlag !== undefined) rule.paths = pathsFlag;
+		const methods = parsed.flags.method;
+		if (methods !== undefined) rule.methods = methods;
+		return await withEngagement(paths, (engagement) => {
+			const next = clonePolicy(engagement.currentScope().policy);
+			next.rules.push(rule);
+			const revision = engagement.commitScope(next, "cli: scope add");
+			writeJson(io, { revision, policy: validateScopePolicy(next) });
+			return 0;
+		});
+	}
+	if (sub === "remove") {
+		if (rest.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena scope remove <index>");
+		const index = Number(rest[0]);
+		return await withEngagement(paths, (engagement) => {
+			const next = clonePolicy(engagement.currentScope().policy);
+			if (!Number.isInteger(index) || index < 1 || index > next.rules.length) {
+				throw new HienaError("invalid_arguments", `Rule index out of range: ${rest[0]}`);
+			}
+			next.rules.splice(index - 1, 1);
+			const revision = engagement.commitScope(next, `cli: scope remove ${index}`);
+			writeJson(io, { revision, policy: next });
+			return 0;
+		});
+	}
+	if (sub === "set") {
+		const parsed = parseFlags(rest, ["file"]);
+		const file = singleFlag(parsed, "file");
+		if (file === undefined) throw new HienaError("invalid_arguments", "Usage: hiena scope set --file <path|->");
+		let raw: string;
+		if (file === "-") {
+			if (io.readStdin === undefined) throw new HienaError("invalid_arguments", "stdin is not available");
+			raw = await io.readStdin();
+		} else {
+			raw = readFileSync(file, "utf8");
+		}
+		let parsedPolicy: unknown;
+		try {
+			parsedPolicy = JSON.parse(raw);
+		} catch {
+			throw new HienaError("invalid_arguments", "Policy file is not valid JSON");
+		}
+		const candidate = parsedPolicy as { policy?: unknown };
+		const input =
+			typeof candidate === "object" && candidate !== null && "policy" in candidate ? candidate.policy : parsedPolicy;
+		return await withEngagement(paths, (engagement) => {
+			const policy = validateScopePolicy(input, engagement.currentScope().policy.browser.profileId);
+			const revision = engagement.commitScope(policy, "cli: scope set");
+			writeJson(io, { revision, policy });
+			return 0;
+		});
+	}
+	if (sub === "allow-private") {
+		if (rest.length !== 1 || (rest[0] !== "on" && rest[0] !== "off")) {
+			throw new HienaError("invalid_arguments", "Usage: hiena scope allow-private <on|off>");
+		}
+		const allow = rest[0] === "on";
+		return await withEngagement(paths, (engagement) => {
+			const next = clonePolicy(engagement.currentScope().policy);
+			next.network.allowPrivateAddresses = allow;
+			const revision = engagement.commitScope(next, `cli: allow-private ${allow ? "on" : "off"}`);
+			writeJson(io, { revision, policy: next });
+			return 0;
+		});
+	}
+	throw new HienaError("invalid_arguments", `Unknown scope subcommand: ${sub}`);
+}
+
+async function cmdService(io: CliIo, paths: HienaPaths): Promise<number> {
+	const service = new HienaService({ paths });
+	const server = await startServiceServer(service, paths);
+	io.stdout(`Hiena service listening on ${paths.socketFile}\n`);
+	await new Promise<void>((resolve) => {
+		const shutdown = () => {
+			process.off("SIGINT", shutdown);
+			process.off("SIGTERM", shutdown);
+			void server.close().finally(resolve);
+		};
+		process.on("SIGINT", shutdown);
+		process.on("SIGTERM", shutdown);
+	});
+	return 0;
+}
+
+async function cmdBrowser(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub] = args;
+	const action =
+		sub === "start"
+			? "browser_start"
+			: sub === "status"
+				? "browser_status"
+				: sub === "stop"
+					? "browser_stop"
+					: sub === "resume"
+						? "resume_user_wait"
+						: null;
+	if (action === null) throw new HienaError("invalid_arguments", "Usage: hiena browser <start|status|stop|resume>");
+	const result = await controlService(action, { paths });
+	writeJson(io, result);
+	return 0;
+}
+
+async function cmdFlow(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "list") {
+		const parsed = parseFlags(rest);
+		const filter: FlowSearchFilter = {};
+		const hosts = parsed.flags.host;
+		if (hosts !== undefined) filter.hosts = hosts.map((host) => host.toLowerCase());
+		const methods = parsed.flags.method;
+		if (methods !== undefined) filter.methods = methods.map((method) => method.toUpperCase());
+		const statuses = parsed.flags.status;
+		if (statuses !== undefined) {
+			filter.statuses = statuses.map((value) => {
+				const status = Number(value);
+				if (!Number.isInteger(status)) throw new HienaError("invalid_arguments", `Invalid status: ${value}`);
+				return status;
+			});
+		}
+		const source = singleFlag(parsed, "source");
+		if (source !== undefined) {
+			if (source !== "browser" && source !== "proxy" && source !== "http" && source !== "replay") {
+				throw new HienaError("invalid_arguments", `Invalid source: ${source}`);
+			}
+			filter.source = source;
+		}
+		const urlText = singleFlag(parsed, "url-text");
+		if (urlText !== undefined) filter.urlText = urlText;
+		const limitRaw = singleFlag(parsed, "limit");
+		const limit = limitRaw === undefined ? 50 : Number(limitRaw);
+		if (!Number.isInteger(limit)) throw new HienaError("invalid_arguments", `Invalid limit: ${limitRaw}`);
+		return await withEngagement(paths, (engagement) => {
+			writeJson(io, engagement.store.searchFlows(filter, limit));
+			return 0;
+		});
+	}
+	if (sub === "show") {
+		const parsed = parseFlags(rest, ["body-limit"]);
+		const flowId = parsed.positionals[0];
+		if (flowId === undefined) throw new HienaError("invalid_arguments", "Usage: hiena flow show <flowId>");
+		const bodyLimitRaw = singleFlag(parsed, "body-limit");
+		const bodyLimit = bodyLimitRaw === undefined ? undefined : Number(bodyLimitRaw);
+		if (bodyLimit !== undefined && !Number.isFinite(bodyLimit))
+			throw new HienaError("invalid_arguments", "Invalid body limit");
+		return await withEngagement(paths, async (engagement) => {
+			const flow = engagement.store.getFlow(flowId);
+			if (flow === undefined) throw new HienaError("flow_not_found", `Flow not found: ${flowId}`);
+			const details = await presentFlowDetails(
+				flow,
+				engagement.artifacts,
+				engagement.currentScope().policy.redaction.extraHeaders,
+				bodyLimit,
+			);
+			writeJson(io, details);
+			return 0;
+		});
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena flow <list|show>");
+}
+
+async function cmdEvidence(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub !== "list") throw new HienaError("invalid_arguments", "Usage: hiena evidence list [filters]");
+	const parsed = parseFlags(rest);
+	const flowId = singleFlag(parsed, "flow");
+	const findingId = singleFlag(parsed, "finding");
+	const limitRaw = singleFlag(parsed, "limit");
+	const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+	if (limit !== undefined && !Number.isInteger(limit))
+		throw new HienaError("invalid_arguments", `Invalid limit: ${limitRaw}`);
+	return await withEngagement(paths, (engagement) => {
+		const items = engagement.store
+			.listEvidence({
+				...(flowId === undefined ? {} : { flowId }),
+				...(findingId === undefined ? {} : { findingId }),
+				...(limit === undefined ? {} : { limit }),
+			})
+			.map(presentEvidence);
+		writeJson(io, { items });
+		return 0;
+	});
+}
+
+async function cmdFinding(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub === "list") {
+		const parsed = parseFlags(rest);
+		const status = singleFlag(parsed, "status");
+		if (
+			status !== undefined &&
+			status !== "hypothesis" &&
+			status !== "reproduced" &&
+			status !== "verified" &&
+			status !== "rejected"
+		) {
+			throw new HienaError("invalid_arguments", `Invalid status: ${status}`);
+		}
+		const severity = singleFlag(parsed, "severity");
+		if (
+			severity !== undefined &&
+			severity !== "info" &&
+			severity !== "low" &&
+			severity !== "medium" &&
+			severity !== "high" &&
+			severity !== "critical"
+		) {
+			throw new HienaError("invalid_arguments", `Invalid severity: ${severity}`);
+		}
+		const text = singleFlag(parsed, "text");
+		const limitRaw = singleFlag(parsed, "limit");
+		const limit = limitRaw === undefined ? 50 : Number(limitRaw);
+		if (!Number.isInteger(limit)) throw new HienaError("invalid_arguments", `Invalid limit: ${limitRaw}`);
+		return await withEngagement(paths, (engagement) => {
+			const items = engagement.store
+				.listFindings(
+					{
+						...(status === undefined ? {} : { status: status as FindingStatus }),
+						...(severity === undefined ? {} : { severity: severity as FindingSeverity }),
+						...(text === undefined ? {} : { text }),
+					},
+					limit,
+				)
+				.map(presentFinding);
+			writeJson(io, { items });
+			return 0;
+		});
+	}
+	if (sub === "show") {
+		if (rest.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena finding show <findingId>");
+		return await withEngagement(paths, (engagement) => {
+			const finding = engagement.store.getFinding(rest[0] as string);
+			if (finding === undefined) throw new HienaError("finding_not_found", `Finding not found: ${rest[0]}`);
+			writeJson(io, presentFinding(finding));
+			return 0;
+		});
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena finding <list|show>");
+}
+
+async function cmdAudit(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const [sub, ...rest] = args;
+	if (sub !== "export") throw new HienaError("invalid_arguments", "Usage: hiena audit export [--out <file>]");
+	const parsed = parseFlags(rest, ["out"]);
+	const outFile = singleFlag(parsed, "out");
+	return await withEngagement(paths, (engagement) => {
+		const lines = engagement.store
+			.listAudit()
+			.map((event) => JSON.stringify(event))
+			.join("\n");
+		const content = lines === "" ? "" : `${lines}\n`;
+		if (outFile === undefined) {
+			io.stdout(content);
+		} else {
+			const target = outFile.startsWith("/") ? outFile : join(process.cwd(), outFile);
+			writePrivateFileAtomic(target, content);
+			io.stdout(`Wrote audit export to ${target}\n`);
+		}
+		return 0;
+	});
+}

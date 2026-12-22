@@ -1,0 +1,226 @@
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+	callServiceTool,
+	createEngagement,
+	openActiveEngagement,
+	recordExchange,
+	resolveHienaPaths,
+} from "@pi-hiena/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type CliIo, runCli } from "../src/cli.ts";
+
+function captureIo(): { io: CliIo; stdout: () => string; stderr: () => string } {
+	let out = "";
+	let err = "";
+	return {
+		io: {
+			stdout: (text) => {
+				out += text;
+			},
+			stderr: (text) => {
+				err += text;
+			},
+			readStdin: async () => "",
+		},
+		stdout: () => out,
+		stderr: () => err,
+	};
+}
+
+const tempDirs: string[] = [];
+const childCleanups: Array<() => void> = [];
+
+afterEach(() => {
+	for (const fn of childCleanups.splice(0)) fn();
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	vi.unstubAllEnvs();
+});
+
+describe("hiena CLI", () => {
+	it("creates engagements, edits scope through revisions, and lists flows, findings, evidence, and audit", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-cli-"));
+		tempDirs.push(dir);
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+
+		const init = captureIo();
+		expect(await runCli(["init", "demo"], init.io)).toBe(0);
+		const summary = JSON.parse(init.stdout()) as { id: string; name: string };
+		expect(summary.name).toBe("demo");
+
+		const list = captureIo();
+		expect(await runCli(["list"], list.io)).toBe(0);
+		expect(JSON.parse(list.stdout())).toMatchObject({
+			active: summary.id,
+			engagements: [{ id: summary.id, name: "demo" }],
+		});
+
+		const add = captureIo();
+		expect(
+			await runCli(
+				[
+					"scope",
+					"add",
+					"--effect",
+					"allow",
+					"--host",
+					"app.example.test",
+					"--scheme",
+					"https",
+					"--port",
+					"443",
+					"--path",
+					"/",
+					"--method",
+					"GET",
+				],
+				add.io,
+			),
+		).toBe(0);
+		const added = JSON.parse(add.stdout()) as { revision: number; policy: { rules: Array<{ hosts: string[] }> } };
+		expect(added.revision).toBe(2);
+		expect(added.policy.rules).toHaveLength(1);
+
+		const show = captureIo();
+		expect(await runCli(["scope", "show"], show.io)).toBe(0);
+		expect(JSON.parse(show.stdout())).toMatchObject({ revision: 2 });
+
+		const allowPrivate = captureIo();
+		expect(await runCli(["scope", "allow-private", "on"], allowPrivate.io)).toBe(0);
+		const privatePolicy = JSON.parse(allowPrivate.stdout()) as {
+			revision: number;
+			policy: { network: { allowPrivateAddresses: boolean } };
+		};
+		expect(privatePolicy.revision).toBe(3);
+		expect(privatePolicy.policy.network.allowPrivateAddresses).toBe(true);
+
+		const policyFile = join(dir, "policy.json");
+		writeFileSync(policyFile, JSON.stringify(privatePolicy.policy));
+		const set = captureIo();
+		expect(await runCli(["scope", "set", "--file", policyFile], set.io)).toBe(0);
+		expect((JSON.parse(set.stdout()) as { revision: number }).revision).toBe(4);
+
+		const remove = captureIo();
+		expect(await runCli(["scope", "remove", "1"], remove.io)).toBe(0);
+		const removed = JSON.parse(remove.stdout()) as { revision: number; policy: { rules: unknown[] } };
+		expect(removed.revision).toBe(5);
+		expect(removed.policy.rules).toHaveLength(0);
+
+		const engagement = openActiveEngagement(paths);
+		let flowId = "";
+		try {
+			const flow = await recordExchange(
+				engagement.store,
+				engagement.artifacts,
+				{
+					source: "http",
+					startedAt: 1000,
+					durationMs: 3,
+					scopeRevision: 1,
+					request: { method: "GET", url: "https://app.example.test/api", headers: [["Cookie", "secret=1"]] },
+					response: {
+						status: 200,
+						mime: "application/json",
+						headers: [["Set-Cookie", "sid=1"]],
+						body: Buffer.from("{}"),
+					},
+				},
+				1024,
+			);
+			flowId = flow.id;
+			const evidence = engagement.store.createEvidence("proof", "note", [{ kind: "flow", ref: flow.id }]);
+			engagement.store.createFinding({
+				title: "Finding",
+				severity: "high",
+				summary: "summary",
+				steps: ["step"],
+				evidenceIds: [evidence.evidenceId],
+			});
+		} finally {
+			engagement.close();
+		}
+
+		const flowList = captureIo();
+		expect(
+			await runCli(
+				["flow", "list", "--host", "app.example.test", "--method", "GET", "--status", "200"],
+				flowList.io,
+			),
+		).toBe(0);
+		expect(JSON.parse(flowList.stdout())).toMatchObject({ items: [{ id: flowId, method: "GET", status: 200 }] });
+
+		const flowShow = captureIo();
+		expect(await runCli(["flow", "show", flowId], flowShow.io)).toBe(0);
+		expect(flowShow.stdout()).toContain("<redacted>");
+		expect(flowShow.stdout()).not.toContain("secret=1");
+		expect(flowShow.stdout()).not.toContain("sid=1");
+
+		const evidenceList = captureIo();
+		expect(await runCli(["evidence", "list", "--flow", flowId], evidenceList.io)).toBe(0);
+		expect(JSON.parse(evidenceList.stdout())).toMatchObject({ items: [{ title: "proof", flowIds: [flowId] }] });
+
+		const findingList = captureIo();
+		expect(await runCli(["finding", "list", "--severity", "high"], findingList.io)).toBe(0);
+		const findings = JSON.parse(findingList.stdout()) as { items: Array<{ findingId: string; title: string }> };
+		expect(findings.items).toHaveLength(1);
+		expect(findings.items[0]?.title).toBe("Finding");
+
+		const findingShow = captureIo();
+		expect(await runCli(["finding", "show", findings.items[0]?.findingId as string], findingShow.io)).toBe(0);
+		expect(JSON.parse(findingShow.stdout())).toMatchObject({
+			title: "Finding",
+			severity: "high",
+			status: "hypothesis",
+		});
+
+		const auditFile = join(dir, "audit.jsonl");
+		const audit = captureIo();
+		expect(await runCli(["audit", "export", "--out", auditFile], audit.io)).toBe(0);
+		const lines = readFileSync(auditFile, "utf8").trim().split("\n");
+		expect(lines.length).toBeGreaterThan(0);
+		expect(JSON.parse(lines[0] as string)).toMatchObject({ actor: "user", action: "engagement_created" });
+
+		const bad = captureIo();
+		expect(await runCli(["nope"], bad.io)).toBe(1);
+		expect(bad.stderr()).toContain("Error [invalid_arguments]");
+	});
+
+	it("runs the service command in the foreground and answers socket tool calls", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-cli-service-"));
+		tempDirs.push(dir);
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "service-test");
+		const binPath = fileURLToPath(new URL("../src/bin.ts", import.meta.url));
+		const child = spawn(process.execPath, ["--conditions=source", binPath, "service"], {
+			env: { ...process.env, HIENA_HOME: dir, HIENA_ENGAGEMENT: "" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stderr = "";
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString();
+		});
+		childCleanups.push(() => {
+			if (child.exitCode === null) child.kill("SIGKILL");
+		});
+		const deadline = Date.now() + 5000;
+		while (!existsSync(paths.socketFile) && Date.now() < deadline) await sleep(25);
+		expect(existsSync(paths.socketFile), stderr).toBe(true);
+		const result = await callServiceTool("scope_status", {}, { paths, autoStart: false });
+		expect(result).toMatchObject({ ok: true });
+		child.kill("SIGTERM");
+		const exitCode = await new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+		expect(exitCode).toBe(0);
+		expect(existsSync(paths.socketFile)).toBe(false);
+	});
+});
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}

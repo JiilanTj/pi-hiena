@@ -1,0 +1,37 @@
+{
+	"name": "@pi-hiena/hiena",
+	"version": "0.1.0",
+	"description": "Hiena CLI, service entry point, and local engagement commands",
+	"type": "module",
+	"bin": {
+		"hiena": "./dist/bin.js"
+	},
+	"exports": {
+		".": {
+			"source": "./src/cli.ts",
+			"types": "./dist/cli.d.ts",
+			"import": "./dist/cli.js"
+		}
+	},
+	"files": [
+		"dist",
+		"README.md"
+	],
+	"scripts": {
+		"clean": "node ../../scripts/package-files.mjs clean dist",
+		"build": "tsc -p tsconfig.build.json",
+		"test": "vitest --run"
+	},
+	"author": "Pi Hiena",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@pi-hiena/core": "0.1.0"
+	},
+	"devDependencies": {
+		"@types/node": "22.19.19",
+		"vitest": "4.1.12"
+	}
+}

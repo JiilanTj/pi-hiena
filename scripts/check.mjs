@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const TSC = join(dirname(require.resolve("typescript/package.json")), "bin", "tsc");
 const ROOT = process.cwd();
 const P4 = join(ROOT, "apps", "p4");
+const HIENA = join(ROOT, "apps", "hiena");
 
 // tsc keeps what it checked in a build info file and rechecks only what an edit affects (5-6 s down to 1-2 s). The
 // files live in the worktree's own node_modules/.cache (gitignored, one per worktree), so they never travel in git.
@@ -38,6 +39,8 @@ const STEPS = [
 	["browser smoke", ROOT, ["scripts/check-browser-smoke.mjs"]],
 	["p4 biome", P4, ["../../scripts/biome-check.mjs", "--write", ...BIOME_SCOPE]],
 	["p4 tsc", P4, [TSC, "--noEmit", ...incremental("p4")]],
+	["hiena biome", HIENA, ["../../scripts/biome-check.mjs", "--write", ...BIOME_SCOPE]],
+	["hiena tsc", ROOT, [TSC, "--noEmit", "-p", "apps/hiena/tsconfig.json", ...incremental("hiena")]],
 	["p4 machine paths", P4, ["--disable-warning=ExperimentalWarning", "scripts/check-machine-paths.ts"]],
 	// Every mutation rule's line still in its file, so whoever edits a guarded line updates its rule in that commit.
 	[

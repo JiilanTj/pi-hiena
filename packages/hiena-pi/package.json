@@ -1,0 +1,45 @@
+{
+	"name": "@pi-hiena/pi",
+	"version": "0.1.0",
+	"description": "Pi extension registering Hiena bug-hunting tools backed by the Hiena service",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"pi": {
+		"extensions": ["./dist/index.js"]
+	},
+	"files": [
+		"dist",
+		"README.md"
+	],
+	"scripts": {
+		"clean": "node ../../scripts/package-files.mjs clean dist",
+		"build": "tsc -p tsconfig.build.json",
+		"test": "vitest --run"
+	},
+	"author": "Pi Hiena",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@pi-hiena/core": "0.1.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"typebox": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.10.0",
+		"@types/node": "22.19.19",
+		"typebox": "1.3.27",
+		"vitest": "4.1.12"
+	}
+}

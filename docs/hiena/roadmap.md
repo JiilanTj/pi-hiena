@@ -11,8 +11,8 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 
 | Phase | Theme | Main deliverables |
 | --- | --- | --- |
-| 0 | Design | `docs/hiena/*`, AGENTS.md rules, fork README notice (this change) |
-| 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI |
+| 0 | Design | `docs/hiena/*`, AGENTS.md rules, fork README notice (done) |
+| 1 | MVP vertical slice | Service, scope engine, store, CDP browser, flow tools, replay/diff, evidence/findings/verify, Pi adapter, CLI (implemented 2026-12-22) |
 | 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking |
 | 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates |
 | 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples |
@@ -27,6 +27,12 @@ Deliverables: `docs/hiena/README.md`, `design.md`, `security.md`, `tools.md`, `d
 Acceptance: docs cross-reference each other consistently; `npm run check` still passes (no code changed).
 
 ## Phase 1: MVP vertical slice
+
+Status: implemented 2026-12-22 in `packages/hiena-core`, `packages/hiena-pi`, and `apps/hiena`. `npm run check`
+and the three Hiena test suites pass (40 tests total); browser integration tests launch the installed local Chrome
+in headless mode and are skipped only when Chrome is unavailable. Deviations recorded during implementation:
+browser-context `http_send`/`flow_replay` supports `redirects: "manual"` only (`follow` returns
+`not_supported`), and the service honors `HIENA_CHROME_HEADLESS=1` for CI/fixture tests.
 
 Goal: an agent running in Pi can, inside a user-created engagement scope, drive an authenticated dedicated
 Chrome, see captured traffic, replay a modified request, diff responses, save evidence, and verify a finding —
@@ -173,11 +179,14 @@ against a canary listener); docs state the exact residual risks; no release clai
 - Benchmarks: flow search and snapshot latency budgets from design.md are measured in phase 1 benches, not
   guessed.
 
-## Open items to resolve before phase 1 implementation lands
+## Resolved during phase 1 implementation
 
-1. Confirm Chrome path discovery list and minimum Chrome version for `--remote-debugging-pipe` on macOS.
-2. Pick SQLite binding (`node:sqlite` availability on Node 22.19 vs pinned dependency) and confirm build/lint
-   rules for a native-free dependency set.
-3. Finalize path canonicalization edge-case table with tests before accepting the scope engine.
-4. Finalize Pi extension package manifest/entry layout so `pi -e ./packages/hiena-pi` (or package install) works
-   from this monorepo without publishing.
+1. Chrome discovery and pipe transport were verified on macOS with the installed Google Chrome (standard app path,
+   `--remote-debugging-pipe`, headed default, `HIENA_CHROME_HEADLESS=1` for tests/CI).
+2. SQLite binding: Node's built-in `node:sqlite` (`DatabaseSync`) with WAL, foreign keys, synchronous=FULL.
+3. Scope canonicalization and evaluation edge cases are covered by `packages/hiena-core/test/scope.test.ts`
+   (wildcards, IDN/punycode, ports/schemes, path segment prefixes, methods, deny-wins, private/mapped addresses,
+   DNS failures, redirects).
+4. Extension package layout: `@pi-hiena/pi` exposes `./dist/index.js` through the `pi` manifest; root build
+   builds `hiena-core`, `hiena-pi`, and `apps/hiena` after upstream packages, and `npm run check` covers
+   `apps/hiena` with its own Biome and tsc steps.

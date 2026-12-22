@@ -200,9 +200,9 @@ values replaced by `<redacted>`.
 
 Sends a new request through Hiena's guarded HTTP client. Scope is checked before every hop; redirects default to
 `manual` (the `3xx` response is recorded and returned). `auth: { kind: "browser", tab }` sends the request from
-that tab's page context so the browser attaches its live cookies (CORS limitations apply); `{ kind: "none" }`
-is the default. `{ kind: "credential", name }` is phase 3 (Keychain profiles) and returns `not_supported`
-before then.
+that tab's page context so the browser attaches its live cookies (CORS limitations apply; only
+`redirects: "manual"` is supported there); `{ kind: "none" }` is the default. `{ kind: "credential", name }` is
+phase 3 (Keychain profiles) and returns `not_supported` before then.
 
 ```ts
 {
@@ -304,7 +304,9 @@ Resends a stored flow with overrides. Transport determines how the request is re
   model), and body are used as the base; overrides are applied in the service.
 - `"tab"` (requires `tab`): the stored request is sent from that tab's page context with live browser
   credentials; browser-managed headers (`cookie`, `host`, `content-length`, `connection`, `origin`, `referer`,
-  hop-by-hop) are dropped from the inherited set, and the page's own origin/CORS rules apply.
+  hop-by-hop) are dropped from the inherited set, and the page's own origin/CORS rules apply. Browser-context
+  requests support only `redirects: "manual"` in phase 1; `follow` returns `not_supported` because page fetches
+  cannot be redirect-guarded hop by hop.
 
 Overrides: `method` and `url` replace values (URL scope-checked); `headers.set` replaces by case-insensitive
 name or appends; `headers.remove` deletes by name; `body` replaces it, or `{ kind: "none" }` removes it (omitted

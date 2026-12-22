@@ -197,3 +197,19 @@ under the same engagement directory; raw headers in the DB, raw bodies in artifa
 **Consequences:** dedupe of identical bodies; simple backup by directory copy (with DB checkpoint); same-user
 disk access trivially reads raw data (trust boundary documented); future engines (Cloudflare DO etc.) out of
 scope.
+
+## D13 — Upstream catalog drift test update (packages/ai)
+
+**Status:** accepted (2026-12-22).
+
+**Context:** `npm run check` failed in two skipped OpenRouter e2e tests (`packages/ai/test/stream.test.ts`,
+`packages/ai/test/image-tool-result.test.ts`) after hydrating current model data: they referenced
+`z-ai/glm-4.5v`, which the live catalog no longer contains. The hydrated model data is gitignored, so the
+failure is upstream catalog drift rather than fork code.
+
+**Decision:** Update those two test references to the current image-capable `z-ai/glm-4.6v` (label and
+`getModel` call) so `npm run check` passes without touching runtime code. This is the minimal upstream-test
+patch allowed by D1.
+
+**Consequences:** the e2e tests remain skipped without `OPENROUTER_API_KEY`; no runtime behavior changes; if
+upstream fixes the same drift, prefer upstream's change when reconciling.
