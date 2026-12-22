@@ -445,3 +445,124 @@ raw data.
 **Consequences:** verification privilege is enforced by Durable's per-conversation tool list (tested); web and
 recon subagents can be delegated browser/recon work without gaining `finding_verify`; reports are Markdown/JSON
 only (no HTML in phase 5); raw exports are explicit, audited, and stay in the user's engagement directory.
+
+## D23 — Phase 6 isolation: network-none container sandbox, strict engagement profile, residual risks
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Arbitrary shell commands run by an agent can bypass Hiena's scope engine (curl, Python sockets, DNS,
+etc.). Phase 6 adds a sandboxed/remote execution option for untrusted work and a strict profile with no
+unsandboxed bash/file tools. macOS has no supported `sandbox-exec` isolation guarantee, so isolation must be a
+separate container/VM boundary; on macOS the practical local runner is a container runtime.
+
+**Decision:** Add a local container sandbox runner (`packages/hiena-core/src/sandbox/runner.ts`) invoked by the
+model tool `sandbox_exec` (shared tool catalog; 30 tools). The runner uses the user-installed `docker` CLI
+(override `HIENA_CONTAINER_RUNTIME`) with a locally available image (default `alpine:3.20`, override
+`HIENA_SANDBOX_IMAGE`) and `--pull=never` so it never pulls images from the network. Each command runs as
+`sh -lc <command>` inside a fresh container with: `--network none` (no egress at all; the canary listener test
+asserts zero connections), read-only root filesystem, `--cap-drop ALL`, `--security-opt no-new-privileges`,
+`--pids-limit 128`, `--memory 256m`, `--cpus 1`, a noexec/nosuid 64 MiB `/tmp` tmpfs, a minimal `HOME=/tmp`,
+host uid/gid user mapping where available, and a bind mount of only the per-engagement workspace
+`$HIENA_HOME/engagements/<id>/sandbox/` (0700) at `/work`. Host env vars, Hiena home, engagement DB, Chrome
+profiles, proxy CA, and Keychain are not mounted or passed. The command is passed as container argv (never a host
+shell); stdout/stderr are captured with a 64 KiB cap per stream; command timeout defaults to 30 s (max 120 s);
+timeout/cancel kills the container (`docker rm -f` fallback) and records timeout/cancelled flags. Missing container
+runtime/daemon/image fails with `sandbox_unavailable`; there is no unsandboxed fallback. `sandbox_exec` results
+are bounded and audited (`sandbox_exec` summary: exit code, timeout/cancel, duration, image, output sizes).
+
+Strict profile: engagement meta `strict_mode` (store getter/setter, CLI `hiena strict on|off|status`, control
+actions `strict_get`/`strict_set` audited `strict_mode_changed`). When enabled, `@pi-hiena/pi` checks `strict_get`
+on `session_start` and restricts Pi's active tools to the Hiena tool names (removing built-in `bash`/`read`/
+`write`/`edit`/MCP/codemode exposure); the Pi command line also documents `--no-builtin-tools --no-mcp` as defense
+in depth. The standalone Durable runtime takes `strict` and configures the root conversation's tool list explicitly
+to Hiena tools + `subagent` (it already has no host shell/file tools; only `sandbox_exec`). Subagent roles inherit
+the same service tools; strict mode does not add unsandboxed tools.
+
+Expected residual risks are documented in `docs/hiena/security-review.md`: the container shares the host kernel and
+depends on the container runtime/daemon (a same-user attacker or container-escape vulnerability breaks isolation);
+the sandbox workspace is writable and can consume host disk; the sandbox uses a user-chosen image whose contents
+are trusted by the user; no-network means in-scope network work must still go through Hiena's scope-checked tools;
+Pi's strict tool filter removes built-in tools from model exposure but does not prevent a malicious separately
+loaded extension from running code in the Pi process.
+
+**Consequences:** sandbox canary integration test runs only when a Docker daemon and the configured image are
+available (skips clearly otherwise; unit tests cover runner flags/validation/caps/timeout/cancel/audit with an
+injectable runner); the tool cannot reach out-of-scope hosts because it has no network; phase 7 covers human-run
+packaging checks.
+
+## D24 — Desktop shell: no Tauri app in phase 6
+
+**Status:** accepted (2026-12-22).
+
+**Context:** The roadmap lists an optional signed/notarized desktop shell (Tauri) with a decision recorded.
+
+**Decision:** Defer a Tauri desktop shell. The CLI plus loopback read-only web inspector cover the user workflow,
+and a signed/notarized app would add a separate toolchain and release process without proven demand. Revisit only
+if users need a packaged GUI beyond the browser inspector; then it must be a thin window over the same local
+service API, with code signing/notarization and the same loopback/token auth, recorded in a new decision.
+
+**Consequences:** no Tauri dependency or signing pipeline in this phase; packaging/notarization remains a future
+task and phase 7 covers manual CLI/web behavior.
+
+## D25 — AI-assisted scope onboarding from a pasted bounty prompt (user-confirmed, not a model tool)
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Users want to paste a bug-bounty brief (details + scope text) into Pi and have Hiena record the
+targets before the agent starts. Letting the model call a scope-mutation tool would break D4/security.md: a
+prompt-injected page or model error could widen its own authorization.
+
+**Decision:** Keep scope user-mutated only. Add deterministic extraction in `@pi-hiena/core`
+(`scope/inputs.ts`, `extractScopeTargetsFromText`) and a trusted Pi extension user-input handler: when the active
+engagement has no allow rules, interactive user input pasted into Pi is scanned for URLs, wildcard hosts, IPs,
+and domains; candidates open in an editor for the user to remove/edit; saving commits allow rules through
+user-only service control action `scope_add_allow` (audit `scope_revision_created`, actor `user`, note
+`pi: scope from user prompt`). Private/local hosts trigger an explicit `confirm` before enabling
+`allowPrivateAddresses`. A `/hiena-scope [targets|show]` user command provides the same action later. The model
+never receives a scope-mutation tool; `scope_status` remains read-only; the input hook skips extension-injected
+messages and slash commands. `pihiena` no longer prompts for scope at startup: it creates/uses the engagement and
+launches Pi directly, printing a hint that the first prompt will propose scope targets (or `--scope` can still
+pre-seed rules non-interactively).
+
+**Consequences:** pasted prompt text is user input (not target page content), extraction is deterministic and
+requires user edit/confirm; scope changes stay user-audited and cannot be driven by the model; `/hiena-scope`
+covers later additions; `pihiena --scope` remains for scripts/automation.
+
+## D26 — Hiena TUI branding, update-notice suppression, isolated agent dir, and legacy Pi detach
+
+**Status:** accepted (2026-12-23).
+
+**Context:** `pihiena` launched upstream Pi with the default `~/.pi/agent` profile, so the TUI showed the Pi
+logo/wordmark, Pi version and update notices, the user's full `~/.agents/skills` list as startup resources, and
+Pi's first-run/update UI. The user wants the interactive entry point branded as Hiena, free of Pi update notices,
+and detached from the old Pi installation.
+
+**Decision:** Keep the upstream patch minimal and use Pi's extension UI APIs for presentation:
+- `pihiena` passes `--agent-dir $HIENA_HOME/agent` (so Pi never reads or writes `~/.pi/agent`) and sets
+  `PI_SKIP_VERSION_CHECK=1`, `PI_APP_TITLE=Hiena`, and `HIENA_HOME` for the child process. The strict default
+  launch adds `--no-skills`; `--with-builtin-tools` keeps Pi's built-in tools/extensions and its normal skill
+  behavior.
+- `apps/hiena/src/agent-config.ts` prepares `$HIENA_HOME/agent` (mode 0700): writes the Hiena themes
+  (`hiena-dark.json`, `hiena-light.json`) and seeds `settings.json` with `theme: "hiena-light/hiena-dark"` and
+  `quietStartup: "header"` (hides the startup resource listing while keeping the Hiena header). On first
+  preparation it copies provider auth (`auth.json`), custom models (`models.json`), and whitelisted model
+  defaults (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `modelThinkingLevels`) from `~/.pi/agent`
+  only when the target key/file is missing. Files are written atomically with mode 0600; values are never
+  printed, logged, or passed to the model. The launcher never deletes the legacy directory itself; the old
+  `~/.pi` config is unused once this profile exists and can be removed by the user.
+- `@pi-hiena/pi` installs a Hiena-branded header (`ctx.ui.setHeader`), footer status line (`ctx.ui.setStatus`),
+  terminal title, working message, and hidden-thinking label on `session_start` and refreshes the header/status
+  after user-confirmed scope changes (`scope_get` control action now also returns the active engagement
+  `{id, name}`). The header shows Hiena branding, engagement/scope summary, and hints; the extension does not
+  change scope semantics or add model tools.
+- Minimal upstream `packages/coding-agent` patches: `checkForPackageUpdates()` returns `[]` when
+  `PI_SKIP_VERSION_CHECK` is set (the existing version check already honors it), removing Pi's "Update
+  Available" and "Package Updates Available" startup notices in `pihiena` without touching other modes; and
+  `APP_TITLE` is read as `PI_APP_TITLE || ...` so `updateTerminalTitle()` keeps the Hiena title after session
+  binding/reload instead of resetting to `π`. Primary TUI tests remain upstream and are unchanged; Hiena UI
+  behavior is tested in `@pi-hiena/pi`.
+
+**Consequences:** `pihiena` shows Hiena branding, theme, engagement/scope status, and no Pi update banners; Pi
+sessions and auth live under `$HIENA_HOME/agent`; legacy `~/.pi` is read only for one-way migration of missing
+target files and can be deleted safely afterwards. Direct `pi` invocations keep upstream behavior except the
+package-update check honors `PI_SKIP_VERSION_CHECK` and `APP_TITLE` honors `PI_APP_TITLE`.

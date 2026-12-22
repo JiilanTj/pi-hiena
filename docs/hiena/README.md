@@ -4,7 +4,7 @@ Hiena is the agentic bug-hunting harness added by this fork of Pi (`pi-hiena`). 
 Chrome, captured HTTP traffic, scope-checked request replay and diffing, evidence capture, and findings that need
 a reproducible validation before they count as verified.
 
-Status (2026-12-22): phases 1-5 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
+Status (2026-12-22): phases 1-6 are implemented. Phase 1 covers `packages/hiena-core`, `packages/hiena-pi`,
 and `apps/hiena` (store, scope engine, guarded HTTP, dedicated Chrome/CDP, flows, replay/diff,
 evidence/findings/verify, audit, service socket, Pi extension, CLI, tests). Phase 2 adds the mitmproxy sidecar
 with HTTP/WebSocket capture, `flow_messages`, `proxy_status`, CA commands, `browser.subresourcePolicy:
@@ -15,7 +15,9 @@ and the personal-Chrome MV3 extension bridge (`hiena chrome pair`). Phase 4 adds
 offline code mode recipes ([recipes.md](recipes.md)), and the 100k-row `flow_search` bench. Phase 5 adds Durable
 subagent roles (`recon`, `web`, `validator`) with enforced tool allowlists plus the `Subagent` orchestration
 tool (`subagent`), and CLI report export (`hiena export`, Markdown/JSON, redacted by default, explicit `--raw`).
-Phases 6-7 remain planned, including Phase 7 for human-in-the-loop E2E checks. The documents here are the binding
+Phase 6 adds the network-none container sandbox tool `sandbox_exec`, the strict engagement profile
+(`hiena strict`), security review findings ([security-review.md](security-review.md)), and the Tauri deferral
+decision (D24). Phase 7 remains planned for human-in-the-loop E2E checks. The documents here are the binding
 plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
 
 ## Reading path
@@ -27,12 +29,49 @@ plan and rules; the upstream Pi docs stay in `README.md` and `packages/*/docs`.
 | [tools.md](tools.md) | Model-facing tool catalog: inputs, outputs, semantics, errors, limits |
 | [data-model.md](data-model.md) | Engagement directory, SQLite schema, scope policy JSON, IDs, artifacts, redaction rules |
 | [recipes.md](recipes.md) | Runnable code mode recipe examples (recon/probe, bounded fuzz), tested offline |
+| [security-review.md](security-review.md) | Phase 6 review against security.md: controls, tests, and residual risks |
 | [roadmap.md](roadmap.md) | Phases 0-7 with deliverables, acceptance criteria, and test strategy |
 | [decisions.md](decisions.md) | Decision log; later entries supersede earlier ones |
 
 Read `README.md`, `design.md`, `security.md` and `decisions.md` in full before changing Hiena code or docs. Read
 `tools.md` and `data-model.md` when changing tool contracts or storage. The agent-facing working rules for this
 fork are in [AGENTS.md](../../AGENTS.md) under "Pi Hiena (fork)".
+
+## Quick start (`pihiena`)
+
+Build once (`npm run build` from the repo root), then launch the Pi Hiena TUI:
+
+```bash
+pihiena
+```
+
+On first run `pihiena` ensures an active engagement (`pihiena` by default, or pass `--engagement <name>`), prints
+the engagement/scope summary, prepares the isolated profile under `$HIENA_HOME/agent`, and starts Pi with the
+Hiena extension, Hiena header/theme/footer status, and only Hiena tools active (no built-in bash/file/MCP tools
+or skills; use `--with-builtin-tools` to opt out). Pi never reads `~/.pi/agent`: on first run `pihiena` copies
+provider auth (`auth.json`), custom models (`models.json`), and default model settings from the legacy profile
+when the target is missing, without printing secrets, then sets `theme: "hiena-light/hiena-dark"` and
+`quietStartup: "header"` in the Hiena settings. `PI_SKIP_VERSION_CHECK=1` suppresses Pi's version and package
+update notices. The old `~/.pi` directory is unused afterwards and can be removed. Connect a provider inside Pi
+with `/login` or `/model` (or pass Pi flags such as `--model provider/model-id` after `pihiena`).
+
+When the engagement scope is empty, paste your bug-bounty brief (details + scope text) into the first Pi prompt.
+The Hiena extension deterministically extracts URL/wildcard/IP/domain targets and opens an editor; review/edit
+the allow list and save (with an explicit confirmation if local/private hosts are included). Scope is recorded as
+a user action, then the agent runs and can read it via `scope_status`. Later additions use `/hiena-scope <targets>`
+(or `hiena scope add` for detailed methods/paths). You can also pre-seed rules non-interactively:
+
+```bash
+pihiena --scope example.com --scope '*.example.com' --model provider/model-id
+pihiena --scope http://127.0.0.1:8080 --allow-private
+pihiena --engagement my-bounty --scope https://app.example.com/api
+```
+
+The Hiena extension adds a branded header (engagement, scope revision, allow/deny counts, strict/private state,
+and hints), a footer status line, working/thinking labels, and refreshes them after user-confirmed scope changes.
+Pi sessions and auth live under `$HIENA_HOME/agent`; Pi's startup resource listing and update banners are hidden
+in `pihiena`. Existing engagements/scopes are reused. The model has no scope-mutation tool; scope changes always
+require a user action and are audited. `pihiena -- --help` forwards help to Pi.
 
 ## What Hiena adds
 
@@ -57,6 +96,10 @@ and the agent process:
   that record every request and stop on cancel.
 - **Subagent roles and reports**: Durable subagents with enforced tool allowlists (`recon`, `web`, `validator`;
   lead orchestration) and `hiena export` Markdown/JSON reports (redacted by default, raw only by explicit CLI).
+- **Sandboxed shell and strict profile**: `sandbox_exec` runs untrusted commands in a network-none, read-only
+  container over a per-engagement workspace; `hiena strict` removes Pi built-in shell/file tools from model
+  exposure (tool filtering plus documented Pi flags; see [security-review.md](security-review.md) for residual
+  risks).
 - **Audit**: every tool call, scope change, active request, credential use, evidence and finding transition.
 
 ## Layout
@@ -64,7 +107,7 @@ and the agent process:
 New work lives in fork-owned paths. Upstream packages are not renamed or restructured.
 
 ```text
-packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, credentials, inspector, recon, fuzz, service
+packages/hiena-core/                 @pi-hiena/core: domain logic, store, scope, browser/HTTP/proxy, credentials, inspector, recon, fuzz, sandbox, report, service
   sidecars/mitmproxy/addon.py        mitmproxy addon (Python) shipped with hiena-core (phase 2)
   test/flow-search-bench.ts          flow_search 100k-row benchmark (npm run bench:flow-search)
 packages/hiena-pi/                   @pi-hiena/pi: Pi extension adapter registering Hiena tools (shared schemas in src/tools.ts)

@@ -424,4 +424,14 @@ export const TOOLS: HienaToolSpec[] = [
 			timeoutMs: Type.Optional(Type.Number()),
 		}),
 	},
+	{
+		name: "sandbox_exec",
+		label: "Sandbox Exec",
+		description:
+			"Run a shell command inside a fresh network-none container over the engagement sandbox workspace (read-only rootfs, dropped capabilities, bounded output/time); never runs on the host shell.",
+		parameters: Type.Object({
+			command: Type.String(),
+			timeoutMs: Type.Optional(Type.Number()),
+		}),
+	},
 ];

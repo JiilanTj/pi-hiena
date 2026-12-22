@@ -41,6 +41,10 @@ export const LIMITS = {
 	fuzzConcurrencyDefault: 1,
 	fuzzConcurrencyMax: 8,
 	fuzzTemplateCharsMax: 4096,
+	sandboxOutputBytesMax: 64 * 1024,
+	sandboxTimeoutDefaultMs: 30_000,
+	sandboxTimeoutMaxMs: 120_000,
+	sandboxCommandCharsMax: 8192,
 } as const;
 
 /** Clamps a caller-supplied limit to an integer in [min, max], falling back to the default. */

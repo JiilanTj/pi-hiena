@@ -122,6 +122,8 @@ export interface HienaRuntimeOptions {
 	/** Current approval-gated tool names (`"*"` for all). */
 	approvalTools: () => string[] | Promise<string[]>;
 	model?: { provider: string; modelId: string };
+	/** Strict profile: configure the root conversation with only Hiena tools + subagent. */
+	strict?: boolean;
 	/** Optional foreground approval callback; when omitted callers deliver signals themselves. */
 	onApprovalRequest?: (request: PendingApproval) => Promise<boolean> | boolean;
 }
@@ -259,82 +261,81 @@ export async function openHienaRuntime(options: HienaRuntimeOptions): Promise<Hi
 			),
 		],
 	});
+	const subagentTool = defineTool({
+		name: "subagent",
+		description:
+			"Delegate a self-contained task to a fixed Hiena subagent role: recon (read-only recon/flows), web (browser/flow/evidence/finding work), or validator (read-only plus finding_verify). Returns the child's final answer.",
+		parameters: obj({
+			role: oneOf(["recon", "web", "validator"] as const, {
+				description: "Subagent role whose tool allowlist applies",
+			}),
+			task: str({ description: "Self-contained task for the subagent" }),
+		}),
+		replay: "safe",
+		execute: async (args, api, context) => {
+			const role = args.role as HienaSubagentRole;
+			const allowed = roleTools.get(role);
+			if (allowed === undefined) throw new Error(`Unknown subagent role: ${String(args.role)}`);
+			const parentAgent = await api.agent(context);
+			const childExtensions = parentAgent.extensions.filter(
+				(extension) => extension.name !== SUBAGENT_EXTENSION_NAME,
+			);
+			const child = await api.commit(async (tx) => {
+				const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
+				if (existing !== undefined) return existing.id;
+				const created = await tx.createConversation({ ownership: { kind: "task", taskId: api.taskId } });
+				await configure(tx, created.id, {
+					extensions: childExtensions,
+					tools: allowed,
+					instructions: ROLE_INSTRUCTIONS[role],
+				});
+				return created.id;
+			}, context);
+			await api.details({ conversationId: child, role }, context);
+			const handle = await api.conversation(child, context);
+			if (handle === undefined) throw new Error("Subagent conversation disappeared");
+			const settled = await (
+				await handle.submit(
+					{
+						type: "input",
+						content: args.task,
+						requestId: `hiena-subagent:${api.taskId}`,
+					},
+					context,
+				)
+			).wait(context);
+			if (settled.status !== "done" || settled.type !== "input") {
+				return {
+					output: [
+						{
+							type: "text",
+							text: `Subagent (${role}) ended: ${settled.status}${
+								settled.status === "unanswered" ? ` (${settled.reason})` : ""
+							}`,
+						},
+					],
+					details: { conversationId: child, role, status: settled.status },
+					isError: true,
+				};
+			}
+			const answer = await api.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
+			const message = answer?.model?.[0] as AssistantMessage | undefined;
+			const text =
+				message?.role === "assistant"
+					? message.content
+							.filter((part): part is { type: "text"; text: string } => part.type === "text")
+							.map((part) => part.text)
+							.join("")
+					: "";
+			return {
+				output: [{ type: "text", text: text === "" ? "(empty subagent answer)" : text }],
+				details: { conversationId: child, role, status: "done" },
+			};
+		},
+	});
 	const subagentExtension: Extension = defineExtension({
 		name: SUBAGENT_EXTENSION_NAME,
-		tools: [
-			defineTool({
-				name: "subagent",
-				description:
-					"Delegate a self-contained task to a fixed Hiena subagent role: recon (read-only recon/flows), web (browser/flow/evidence/finding work), or validator (read-only plus finding_verify). Returns the child's final answer.",
-				parameters: obj({
-					role: oneOf(["recon", "web", "validator"] as const, {
-						description: "Subagent role whose tool allowlist applies",
-					}),
-					task: str({ description: "Self-contained task for the subagent" }),
-				}),
-				replay: "safe",
-				execute: async (args, api, context) => {
-					const role = args.role as HienaSubagentRole;
-					const allowed = roleTools.get(role);
-					if (allowed === undefined) throw new Error(`Unknown subagent role: ${String(args.role)}`);
-					const parentAgent = await api.agent(context);
-					const childExtensions = parentAgent.extensions.filter(
-						(extension) => extension.name !== SUBAGENT_EXTENSION_NAME,
-					);
-					const child = await api.commit(async (tx) => {
-						const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-						if (existing !== undefined) return existing.id;
-						const created = await tx.createConversation({ ownership: { kind: "task", taskId: api.taskId } });
-						await configure(tx, created.id, {
-							extensions: childExtensions,
-							tools: allowed,
-							instructions: ROLE_INSTRUCTIONS[role],
-						});
-						return created.id;
-					}, context);
-					await api.details({ conversationId: child, role }, context);
-					const handle = await api.conversation(child, context);
-					if (handle === undefined) throw new Error("Subagent conversation disappeared");
-					const settled = await (
-						await handle.submit(
-							{
-								type: "input",
-								content: args.task,
-								requestId: `hiena-subagent:${api.taskId}`,
-							},
-							context,
-						)
-					).wait(context);
-					if (settled.status !== "done" || settled.type !== "input") {
-						return {
-							output: [
-								{
-									type: "text",
-									text: `Subagent (${role}) ended: ${settled.status}${
-										settled.status === "unanswered" ? ` (${settled.reason})` : ""
-									}`,
-								},
-							],
-							details: { conversationId: child, role, status: settled.status },
-							isError: true,
-						};
-					}
-					const answer = await api.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-					const message = answer?.model?.[0] as AssistantMessage | undefined;
-					const text =
-						message?.role === "assistant"
-							? message.content
-									.filter((part): part is { type: "text"; text: string } => part.type === "text")
-									.map((part) => part.text)
-									.join("")
-							: "";
-					return {
-						output: [{ type: "text", text: text === "" ? "(empty subagent answer)" : text }],
-						details: { conversationId: child, role, status: "done" },
-					};
-				},
-			}),
-		],
+		tools: [subagentTool],
 		sections: [
 			section(
 				"hiena-subagents",
@@ -352,6 +353,9 @@ export async function openHienaRuntime(options: HienaRuntimeOptions): Promise<Hi
 		BACKGROUND_CONTEXT,
 		options.model === undefined ? {} : { agent: { model: options.model } },
 	);
+	if (options.strict === true) {
+		await conversation.configure({ tools: [...toolRegistrations, subagentTool] }, BACKGROUND_CONTEXT);
+	}
 	harness.resume();
 	return new HienaRuntime(harness, conversation, pendingApprovals);
 }

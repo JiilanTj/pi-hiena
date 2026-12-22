@@ -19,9 +19,12 @@ Non-goals for the first phases:
 - Not a vulnerability scanner suite. No built-in payload library or scanner in the MVP; tools plus code mode are
   the extension point.
 - Not a full Burp replacement. Proxy interception exists for capture; interactive breakpoints can come later.
-- Not an OS sandbox for arbitrary shell commands. Scope covers Hiena's own tools; `bash` remains whatever Pi's
-  coding tools allow until isolation lands (phase 6).
-- Not a Tauri desktop app, not a multi-user server, not a cloud service. Local single-user macOS first.
+- Not an OS sandbox for Pi's own coding tools outside the strict profile. Scope covers Hiena's tools and browser
+  actions; Pi's built-in shell/file tools remain whatever Pi allows unless strict mode is enabled (D23). The only
+  Hiena shell tool, `sandbox_exec`, runs in a network-none container; phase 6 documents the residual container
+  and trust-boundary risks.
+- Not a Tauri desktop app, not a multi-user server, not a cloud service. Local single-user macOS first (Tauri
+  deferred by D24).
 - Not MCP-first. Hiena's tools are native Pi tools; MCP stays available through Pi for third-party integrations.
 
 ## 2. Foundation
@@ -99,7 +102,8 @@ $HIENA_HOME/
   engagements/<engagement-id>/
     hiena.sqlite                   engagement DB (WAL)
     artifacts/<aa>/<bb>/<sha256>   content-addressed bodies, screenshots, downloads
-    exports/                       generated reports/exports
+    exports/                       generated reports/exports (0700, files 0600)
+    sandbox/                       per-engagement writable workspace mounted at /work in sandbox_exec containers
 ```
 
 One engagement is active at a time per service. The active engagement is chosen by the user through the CLI
@@ -150,8 +154,9 @@ is the recommended way to script fan-out, filtering, and loops without flooding 
 
 An engagement is created by the user (`hiena init <name>`) with an empty default-deny scope. Scope rules,
 limits, and policy are versioned; every revision is stored and referenced by flows and audit entries. Only the
-CLI modifies scope (`hiena scope ...`); there is no model tool to change it, and published changes are audited
-with actor `user`. `scope_status` lets the model read the current policy.
+user modifies scope (`hiena scope ...`, or explicit user actions in the Pi extension: editing/confirming the
+first-prompt scope proposal or `/hiena-scope`, D25); there is no model tool to change it, and published changes are
+audited with actor `user`. `scope_status` lets the model read the current policy.
 
 The scope engine evaluates every active Hiena action: `http_send`, `flow_replay`, `finding_verify` replay,
 `browser_open` with a URL, `browser_navigate`, and navigations caused by `browser_click` / `browser_press` /
@@ -241,6 +246,21 @@ rate-limited, honors policy concurrency, aborts in-flight requests on cancel (fl
 every request as a `replay` flow linked to the base flow, and writes a `fuzz_batch` audit summary. It has hard
 caps (default 20/max 100 requests, default 1/max 8 concurrency) and no scope/rate overrides; users can approval-gate
 it in the Durable runtime. Code mode recipes live in [recipes.md](recipes.md).
+
+### Sandboxed shell (phase 6)
+
+`sandbox_exec` runs a command string inside a fresh container via the configured local container runtime
+(`docker` by default, `HIENA_CONTAINER_RUNTIME`; image `HIENA_SANDBOX_IMAGE`, default `alpine:3.20`,
+`--pull=never`) with no network (`--network none`), read-only root filesystem, all capabilities dropped,
+`no-new-privileges`, pids/memory/cpu limits, a noexec/nosuid `/tmp` tmpfs, host uid/gid mapping, minimal
+`HOME=/tmp`, and only the per-engagement `sandbox/` workspace mounted read-write at `/work`. Host env, Hiena home,
+engagement DB, Chrome profiles, proxy CA, and Keychain are not mounted or passed. The runner spawns the runtime
+with an argv vector (never a host shell), caps stdout/stderr at 64 KiB each, defaults to 30 s (max 120 s), and on
+timeout/abort kills the client and best-effort `rm -f` the container. Missing runtime/daemon/image returns
+`sandbox_unavailable`; there is no unsandboxed fallback. Results are bounded and audited as `sandbox_exec`. Strict
+mode is engagement meta `strict_mode` (`hiena strict on|off|status`, audit `strict_mode_changed`): the Pi extension
+restricts active tools to Hiena tools on session start, and the standalone runtime configures its root tool list
+explicitly to Hiena tools + `subagent`. Exact residual risks are in [security-review.md](security-review.md).
 
 ### Flow store
 
@@ -401,8 +421,9 @@ service close). The token is 32 random bytes generated per run; the printed URL 
 HttpOnly, SameSite=Strict cookie, and `/api/*` also accepts `Authorization: Bearer` or the cookie. Every response
 uses the redacting presenter (flows, findings, evidence; bodies capped/truncated). A vanilla HTML app renders the
 data with `textContent` (no innerHTML). Only `GET`/`HEAD` are accepted; mutations stay in CLI or agent tools, and
-scope edits remain CLI-only. `/health` is unauthenticated; everything else requires the token. No Tauri shell
-until the CLI + web workflow is proven; if added later it is only a window around the same local service.
+scope edits remain CLI-only. `/health` is unauthenticated; everything else requires the token. Tauri desktop
+shell is deferred (D24); CLI plus this loopback inspector cover the workflow until a packaged GUI is justified, and
+any future shell must be a thin window over the same local service API with signing/notarization.
 
 ## 12. Lifecycle, failure, and performance
 
@@ -411,8 +432,9 @@ until the CLI + web workflow is proven; if added later it is only a window aroun
   recovery keeps committed flows/evidence/findings/audit.
 - Failure mapping: missing Chrome/pipe failure → `browser_unavailable`; disconnected shared tab / extension
   offline → `tab_not_found` or `browser_unavailable`; missing `mitmdump` → `proxy_status.available: false` and
-  proxy actions `proxy_unavailable`; artifact write failure marks the flow body missing and records an audit
-  entry; store write failure fails the tool call (no silent success).
+  proxy actions `proxy_unavailable`; missing container runtime/daemon/image → `sandbox_unavailable` (never a
+  host-shell fallback); artifact write failure marks the flow body missing and records an audit entry; store
+  write failure fails the tool call (no silent success).
 - Single writer for SQLite; WAL allows read tools concurrently; capture batch commits keep write latency low.
   Targets: tool dispatch overhead under 10 ms excluding network/browser/disk, flow search p95 under 50 ms at
   100k flows with indexed filters, browser snapshot under 200 ms on ordinary pages. `npm run bench:flow-search`
@@ -442,3 +464,6 @@ These are explicitly undecided; resolve in the named phase and log the decision 
    (actor user, audited).
 7. Retention defaults and automatic pruning policy (`hiena gc` exists on demand). (later phase)
 8. Whether Pi's built-in `bash` should be offered in the default Hiena profile or only with isolation (phase 6).
+   **Resolved (D23):** Pi built-ins are user/Pi configuration outside Hiena; strict mode filters active tools to
+   Hiena's tools (no built-in shell/file tools) and Hiena itself only offers the network-none container
+   `sandbox_exec`.

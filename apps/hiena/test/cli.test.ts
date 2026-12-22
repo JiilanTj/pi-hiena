@@ -357,6 +357,22 @@ describe("hiena CLI", () => {
 			expect(await runCli(["inspector", "stop"], inspectorStop.io)).toBe(0);
 			expect(JSON.parse(inspectorStop.stdout())).toEqual({ stopped: true });
 
+			const strictStatus = captureIo();
+			expect(await runCli(["strict", "status"], strictStatus.io)).toBe(0);
+			expect(JSON.parse(strictStatus.stdout())).toEqual({ enabled: false });
+			const strictOn = captureIo();
+			expect(await runCli(["strict", "on"], strictOn.io)).toBe(0);
+			expect(JSON.parse(strictOn.stdout())).toEqual({ enabled: true });
+			const strictStatus2 = captureIo();
+			expect(await runCli(["strict", "status"], strictStatus2.io)).toBe(0);
+			expect(JSON.parse(strictStatus2.stdout())).toEqual({ enabled: true });
+			const strictBad = captureIo();
+			expect(await runCli(["strict", "maybe"], strictBad.io)).toBe(1);
+			expect(strictBad.stderr()).toContain("Usage: hiena strict");
+			const strictOff = captureIo();
+			expect(await runCli(["strict", "off"], strictOff.io)).toBe(0);
+			expect(JSON.parse(strictOff.stdout())).toEqual({ enabled: false });
+
 			const exportRedacted = captureIo();
 			expect(await runCli(["export", "--format", "json", "--out", "cli-redacted.json"], exportRedacted.io)).toBe(0);
 			const exported = JSON.parse(exportRedacted.stdout()) as {

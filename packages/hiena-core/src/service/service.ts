@@ -28,8 +28,15 @@ import {
 	type ProxyWsMessageInput,
 } from "../proxy/proxy-manager.ts";
 import { generateReport, type ReportFormat } from "../report/report.ts";
+import {
+	runDockerSandbox,
+	type SandboxRunner,
+	type SandboxRunOptions,
+	type SandboxRunResult,
+} from "../sandbox/runner.ts";
 import { checkScopeUrl, type ResolveHost, type ScopeCheck } from "../scope/check.ts";
-import type { NormalizedUrl } from "../scope/policy.ts";
+import { parseScopeSpecs } from "../scope/inputs.ts";
+import { clonePolicy, type NormalizedUrl } from "../scope/policy.ts";
 import { RateLimiter } from "../scope/rate-limit.ts";
 import { recordExchange } from "../store/flow-recorder.ts";
 import { redactToolArgs } from "../store/redaction.ts";
@@ -47,6 +54,8 @@ export interface HienaServiceOptions {
 	mitmdumpPath?: string;
 	securityRunner?: SecurityRunner;
 	keychainRunner?: KeychainRunner;
+	/** Overrides the container sandbox runner (tests). */
+	sandboxRunner?: SandboxRunner;
 }
 
 /** Context for one tool call. */
@@ -371,6 +380,12 @@ export class HienaService {
 			payloadHash,
 			payloadTruncated: truncated,
 		});
+	}
+
+	/** Runs one command in the sandbox (network-none container by default; never a host shell). */
+	async runSandbox(options: SandboxRunOptions): Promise<SandboxRunResult> {
+		const runner = this.options.sandboxRunner ?? runDockerSandbox;
+		return await runner(options);
 	}
 
 	/** Reads a credential profile's headers from the Keychain and audits `credential_used` (name only). */
@@ -883,6 +898,69 @@ export class HienaService {
 				detail: { name, removed },
 			});
 			return { removed };
+		}
+		if (action === "strict_get") {
+			await this.refreshEngagement();
+			return { enabled: this.engagement().store.getStrictMode() };
+		}
+		if (action === "strict_set") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "enabled") throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+			}
+			if (typeof controlArgs.enabled !== "boolean") {
+				throw new HienaError("invalid_arguments", "enabled must be a boolean");
+			}
+			engagement.store.setStrictMode(controlArgs.enabled);
+			this.audit("user", "strict_mode_changed", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: { enabled: controlArgs.enabled },
+			});
+			return { enabled: controlArgs.enabled };
+		}
+		if (action === "scope_get") {
+			const engagement = await this.refreshEngagement();
+			const scope = engagement.currentScope();
+			return controlJson({
+				engagement: { id: engagement.id, name: engagement.name },
+				revision: scope.revision,
+				policy: scope.policy,
+			});
+		}
+		if (action === "scope_add_allow") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "specs" && key !== "allowPrivate" && key !== "note") {
+					throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+				}
+			}
+			if (!Array.isArray(controlArgs.specs) || controlArgs.specs.some((entry) => typeof entry !== "string")) {
+				throw new HienaError("invalid_arguments", "specs must be an array of strings");
+			}
+			if (controlArgs.allowPrivate !== undefined && typeof controlArgs.allowPrivate !== "boolean") {
+				throw new HienaError("invalid_arguments", "allowPrivate must be a boolean");
+			}
+			if (controlArgs.note !== undefined && typeof controlArgs.note !== "string") {
+				throw new HienaError("invalid_arguments", "note must be a string");
+			}
+			const parsed = parseScopeSpecs(controlArgs.specs as string[]);
+			const next = clonePolicy(engagement.currentScope().policy);
+			next.rules.push(...parsed.rules);
+			if (controlArgs.allowPrivate === true) next.network.allowPrivateAddresses = true;
+			const note =
+				typeof controlArgs.note === "string" && controlArgs.note.trim() !== ""
+					? controlArgs.note.trim().slice(0, 200)
+					: "user: scope add";
+			const revision = engagement.commitScope(next, note);
+			return controlJson({
+				revision,
+				rulesAdded: parsed.rules.length,
+				hasPrivateHost: parsed.hasPrivateHost,
+				policy: next,
+			});
 		}
 		if (action === "report_export") {
 			const engagement = await this.refreshEngagement();

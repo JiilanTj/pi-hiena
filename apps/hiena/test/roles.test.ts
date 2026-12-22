@@ -21,6 +21,7 @@ import {
 	startServiceServer,
 	type ToolResult,
 } from "@pi-hiena/core";
+import { TOOLS } from "@pi-hiena/pi/tools";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	type HienaSubagentRole,
@@ -365,5 +366,31 @@ describe("Durable subagent roles", () => {
 		expect(children[0]?.transcript.some((text) => text.includes("roles-test"))).toBe(true);
 		const audit = fixture.service.engagement().store.listAudit();
 		expect(audit.some((event) => event.action === "tool_call" && event.detail?.tool === "scope_status")).toBe(true);
+	});
+
+	it("configures the strict runtime root conversation with only Hiena tools plus subagent", async () => {
+		const fixture = await setup();
+		const paths = resolveHienaPaths(fixture.dir);
+		const engagement = openActiveEngagement(paths);
+		const dbFile = join(engagement.dir, "hiena.sqlite");
+		engagement.close();
+		const runtime = await openHienaRuntime({
+			paths,
+			engagementDbFile: dbFile,
+			models: fixture.models,
+			model: { provider: "faux", modelId: "faux-1" },
+			strict: true,
+			approvalTools: async () => [],
+		});
+		cleanupFns.push(async () => {
+			await runtime.close();
+		});
+		const agent = await runtime.conversation.agent(BACKGROUND_CONTEXT);
+		const toolNames = agent.tools.map((tool) => tool.name).sort();
+		expect(toolNames).toEqual(["subagent", ...TOOLS.map((tool) => tool.name)].sort());
+		expect(toolNames).toContain("sandbox_exec");
+		expect(toolNames).not.toContain("bash");
+		expect(toolNames).not.toContain("read");
+		expect(toolNames).not.toContain("write");
 	});
 });

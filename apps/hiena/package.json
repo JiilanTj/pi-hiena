@@ -4,6 +4,7 @@
 	"description": "Hiena CLI, service entry point, and local engagement commands",
 	"type": "module",
 	"bin": {
+		"pihiena": "./dist/pihiena-bin.js",
 		"hiena": "./dist/bin.js"
 	},
 	"exports": {
@@ -30,6 +31,7 @@
 	"dependencies": {
 		"@earendil-works/chord": "1.10.0",
 		"@earendil-works/pi-ai": "1.10.0",
+		"@earendil-works/pi-coding-agent": "1.10.0",
 		"@earendil-works/pi-durable": "1.10.0",
 		"@earendil-works/pi-schema": "1.10.0",
 		"@pi-hiena/core": "0.1.0",

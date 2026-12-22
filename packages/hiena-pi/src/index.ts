@@ -1,15 +1,142 @@
 // Pi extension registering Hiena tools; all policy and storage lives in the Hiena service.
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { callServiceTool, formatToolError, type JsonValue, type ToolContent } from "@pi-hiena/core";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	callServiceTool,
+	controlService,
+	extractScopeTargetsFromText,
+	formatToolError,
+	type JsonValue,
+	parseScopeSpecs,
+	splitScopeInput,
+	type ToolContent,
+} from "@pi-hiena/core";
 import { Type } from "typebox";
 import { HIENA_INSTRUCTIONS, TOOLS } from "./tools.ts";
+import { applyHienaUi, type HienaScopeSummary, type HienaUiContext, type HienaUiState } from "./ui.ts";
+
+async function getScopeSummary(): Promise<HienaScopeSummary> {
+	return (await controlService("scope_get", { timeoutMs: 5000 })) as unknown as HienaScopeSummary;
+}
+
+async function refreshHienaUi(ctx: HienaUiContext, state: HienaUiState): Promise<void> {
+	const [scope, strict] = await Promise.allSettled([
+		getScopeSummary(),
+		controlService("strict_get", { timeoutMs: 5000 }) as Promise<{ enabled?: unknown }>,
+	]);
+	if (scope.status === "fulfilled") state.scope = scope.value;
+	if (strict.status === "fulfilled") state.strict = strict.value.enabled === true;
+	applyHienaUi(ctx, state);
+}
+
+async function saveScopeSpecs(specs: string[], note: string, ctx: Pick<ExtensionContext, "ui">): Promise<boolean> {
+	let parsed: ReturnType<typeof parseScopeSpecs>;
+	try {
+		parsed = parseScopeSpecs(specs);
+	} catch (error) {
+		ctx.ui.notify(`Hiena scope tidak valid: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return false;
+	}
+	let allowPrivate = false;
+	if (parsed.hasPrivateHost) {
+		try {
+			const scope = await getScopeSummary();
+			if (!scope.policy.network.allowPrivateAddresses) {
+				allowPrivate = await ctx.ui.confirm(
+					"Hiena: target lokal/private",
+					"Scope berisi host lokal/private. Aktifkan allowPrivateAddresses untuk engagement ini?",
+				);
+			}
+		} catch {
+			// ignore lookup errors; scope add still validates below
+		}
+	}
+	try {
+		const saved = (await controlService("scope_add_allow", {
+			args: { specs, allowPrivate, note },
+			timeoutMs: 10_000,
+		})) as unknown as { revision: number; rulesAdded: number; hasPrivateHost: boolean };
+		ctx.ui.notify(`Hiena scope disimpan: ${saved.rulesAdded} rule, revision ${saved.revision}`, "info");
+		if (saved.hasPrivateHost && !allowPrivate) {
+			ctx.ui.notify(
+				"Host lokal/private terdeteksi tetapi allowPrivateAddresses mati; jalankan `hiena scope allow-private on` bila perlu.",
+				"warning",
+			);
+		}
+		return true;
+	} catch (error) {
+		ctx.ui.notify(`Gagal menyimpan scope: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return false;
+	}
+}
 
 /** Pi extension entry point. */
 export default function hiena(pi: ExtensionAPI): void {
+	const uiState: HienaUiState = {};
 	pi.on("before_agent_start", (event) => {
 		const guidelines = event.systemPromptOptions.promptGuidelines;
 		if (guidelines !== undefined && !guidelines.includes(HIENA_INSTRUCTIONS)) guidelines.push(HIENA_INSTRUCTIONS);
+	});
+	pi.on("session_start", async (_event, ctx) => {
+		await refreshHienaUi(ctx, uiState);
+		if (uiState.strict === true) {
+			// Strict profile: expose only Hiena tools (no built-in bash/read/write/edit/MCP tools).
+			pi.setActiveTools(TOOLS.map((tool) => tool.name));
+		}
+	});
+	pi.on("input", async (event, ctx) => {
+		if (event.source === "extension" || !ctx.hasUI || event.text.startsWith("/")) {
+			return { action: "continue" };
+		}
+		let scope: HienaScopeSummary;
+		try {
+			scope = await getScopeSummary();
+		} catch {
+			return { action: "continue" };
+		}
+		if (scope.policy.rules.some((rule) => rule.effect === "allow")) {
+			return { action: "continue" };
+		}
+		const candidates = extractScopeTargetsFromText(event.text);
+		if (candidates.length === 0) {
+			return { action: "continue" };
+		}
+		const edited = await ctx.ui.editor(
+			"Hiena: target scope terdeteksi. Edit allow targets (satu per baris: host, *.host, https://host[:port]/path), lalu simpan:",
+			candidates.join("\n"),
+		);
+		if (edited === undefined) return { action: "continue" };
+		const specs = splitScopeInput(edited);
+		if (specs.length === 0) return { action: "continue" };
+		if (await saveScopeSpecs(specs, "pi: scope from user prompt", ctx)) {
+			await refreshHienaUi(ctx, uiState);
+		}
+		return { action: "continue" };
+	});
+	pi.registerCommand("hiena-scope", {
+		description: "Tampilkan scope Hiena atau tambah allow target (host, *.host, https://host[:port]/path)",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			if (trimmed === "" || trimmed === "show") {
+				try {
+					const scope = await getScopeSummary();
+					const allow = scope.policy.rules.filter((rule) => rule.effect === "allow").length;
+					const deny = scope.policy.rules.length - allow;
+					ctx.ui.notify(
+						`Hiena scope revision ${scope.revision}: ${allow} allow, ${deny} deny${
+							scope.policy.network.allowPrivateAddresses ? ", private addresses allowed" : ""
+						}`,
+						"info",
+					);
+				} catch (error) {
+					ctx.ui.notify(`Gagal membaca scope: ${error instanceof Error ? error.message : String(error)}`, "error");
+				}
+				return;
+			}
+			if (await saveScopeSpecs(splitScopeInput(trimmed), "pi: scope command", ctx)) {
+				await refreshHienaUi(ctx, uiState);
+			}
+		},
 	});
 	for (const spec of TOOLS) {
 		pi.registerTool({

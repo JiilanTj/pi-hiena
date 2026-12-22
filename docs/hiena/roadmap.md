@@ -17,7 +17,7 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 | 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates (implemented 2026-12-22) |
 | 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples (implemented 2026-12-22) |
 | 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export (implemented 2026-12-22) |
-| 6 | Isolation and macOS hardening | Sandboxed shell/VM execution for untrusted work, strict profile, packaging |
+| 6 | Isolation and macOS hardening | Network-none container sandbox, strict profile, security review, Tauri deferral (implemented 2026-12-22; see [security-review.md](security-review.md)) |
 | 7 | Human-in-the-loop E2E acceptance | Manual script for checks needing a person: Chrome extension pairing/sharing, login/MFA/CAPTCHA, CA trust prompt, real-provider standalone runtime, packaging smoke (D21) |
 
 ## Phase 0: design (done with this change)
@@ -223,6 +223,24 @@ produce verified findings; generated reports reference evidence and pass redacti
 
 ## Phase 6: isolation and macOS hardening
 
+Status: implemented 2026-12-22. Implementation notes: `packages/hiena-core/src/sandbox/runner.ts` runs
+`sandbox_exec` commands in a fresh container via `docker` (override `HIENA_CONTAINER_RUNTIME`; image
+`HIENA_SANDBOX_IMAGE`, default `alpine:3.20`, `--pull=never`) with `--network none`, read-only rootfs,
+`--cap-drop ALL`, `no-new-privileges`, pids/memory/cpu limits, noexec/nosuid `/tmp` tmpfs, host uid/gid mapping,
+minimal `HOME=/tmp`, and only `$HIENA_HOME/engagements/<id>/sandbox/` mounted at `/work`; output capped at
+64 KiB/stream, timeout default 30 s/max 120 s, cancel/timeout kills the container; missing runtime/daemon/image
+returns `sandbox_unavailable` with no host-shell fallback and the handler audits `sandbox_exec`. Strict profile:
+meta `strict_mode` toggled by `hiena strict on|off|status` (control `strict_get`/`strict_set`, audit
+`strict_mode_changed`); `@pi-hiena/pi` checks `strict_get` on `session_start` and sets active tools to Hiena tools
+only on strict engagements; the standalone runtime takes `strict` from the engagement and configures the root
+tool list explicitly; Pi docs also use `--no-builtin-tools --no-mcp` as defense in depth. Security review is in
+`docs/hiena/security-review.md`; Tauri is deferred (D24). Tests: `sandbox.test.ts` covers runner args, fake-runner
+tool behavior/validation/audit/unavailable errors, strict control actions, and a Docker canary test that started
+a host loopback listener and confirmed the sandbox cannot reach it (run locally on macOS with Docker 29.5.2 and
+`alpine:3.20`: 5/5 passed; the canary test skips cleanly when daemon or image is absent); `hiena-pi` extension test
+confirms strict mode filters out `bash`/`read`/`write`/`edit`; `roles.test.ts` confirms a strict runtime exposes
+only Hiena tools plus `subagent`; CLI tests cover `hiena strict`.
+
 Deliverables: sandboxed/remote execution option for untrusted work (container/VM via `packages/env` or a
 documented local runner), strict profile with no unsandboxed `bash`/file tools, egress constraints for the
 sandbox, optional signed/notarized desktop shell (Tauri decision recorded), security review against
@@ -243,6 +261,8 @@ blocking automated suite completion:
   Keychain credential add/use with real macOS Keychain prompts.
 - Manual script for login/MFA/CAPTCHA in headed dedicated Chrome, proxy CA trust/untrust macOS auth prompt and
   proxy browsing, inspector in a real browser, and packaging smoke on a clean macOS user account.
+- TUI branding: launch `pihiena` and confirm the Hiena header/theme/footer status, no Pi update banners or startup
+  resource/skill listing, `/hiena-scope` refresh, and no dependency on legacy `~/.pi`.
 
 Acceptance: each item has a recorded result (pass/fail + notes) from a human operator on macOS; failures are filed
 as issues or fixed before release.

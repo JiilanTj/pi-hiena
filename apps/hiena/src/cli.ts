@@ -70,6 +70,7 @@ Commands:
   payload add <name>                Read payload items from stdin (JSON array or one per line) for fuzz_batch
   payload list                      List payload set names and counts
   payload remove <name>             Delete a payload set
+  strict <on|off|status>            Enable/disable the strict profile (no host shell/file tools in Pi/session)
   export [--format markdown|json] [--raw] [--out <name>] [--finding <id>...]
                                     Write an engagement report into exports/ (redacted by default)
   run [--model provider/model] [--yes] <prompt...>
@@ -162,6 +163,8 @@ async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<n
 			return await cmdApproval(rest, io, paths);
 		case "payload":
 			return await cmdPayload(rest, io, paths);
+		case "strict":
+			return await cmdStrict(rest, io, paths);
 		case "export":
 			return await cmdExport(rest, io, paths);
 		case "run":
@@ -644,11 +647,13 @@ async function openStandalone(
 	if (models.getModel(model.provider, model.modelId) === undefined) {
 		throw new HienaError("invalid_arguments", `Model not found in catalog: ${model.provider}/${model.modelId}`);
 	}
+	const strict = (await controlService("strict_get", { paths })) as { enabled?: unknown };
 	const runtime = await openHienaRuntime({
 		paths,
 		engagementDbFile: engagementFile,
 		models,
 		model,
+		strict: strict.enabled === true,
 		approvalTools: async () => {
 			const result = (await controlService("approval_get", { paths })) as { tools?: unknown };
 			return Array.isArray(result.tools)
@@ -705,6 +710,20 @@ async function cmdPayload(args: string[], io: CliIo, paths: HienaPaths): Promise
 		return 0;
 	}
 	throw new HienaError("invalid_arguments", "Usage: hiena payload <add|list|remove>");
+}
+
+async function cmdStrict(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	if (args.length !== 1) throw new HienaError("invalid_arguments", "Usage: hiena strict <on|off|status>");
+	const sub = args[0];
+	if (sub === "status") {
+		writeJson(io, await controlService("strict_get", { paths }));
+		return 0;
+	}
+	if (sub === "on" || sub === "off") {
+		writeJson(io, await controlService("strict_set", { paths, args: { enabled: sub === "on" } }));
+		return 0;
+	}
+	throw new HienaError("invalid_arguments", "Usage: hiena strict <on|off|status>");
 }
 
 async function cmdExport(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {

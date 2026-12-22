@@ -40,6 +40,7 @@ export interface EngagementPaths {
 	dbFile: string;
 	artifactsDir: string;
 	exportsDir: string;
+	sandboxDir: string;
 }
 
 /** Resolves the files of one engagement. */
@@ -50,6 +51,7 @@ export function engagementPaths(paths: HienaPaths, engagementId: string): Engage
 		dbFile: join(dir, "hiena.sqlite"),
 		artifactsDir: join(dir, "artifacts"),
 		exportsDir: join(dir, "exports"),
+		sandboxDir: join(dir, "sandbox"),
 	};
 }
 

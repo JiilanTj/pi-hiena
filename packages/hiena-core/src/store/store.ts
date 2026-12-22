@@ -435,6 +435,16 @@ export class HienaStore {
 		this.setMeta("approval_tools", JSON.stringify([...new Set(tools)]));
 	}
 
+	/** Returns whether the strict profile is enabled for this engagement. */
+	getStrictMode(): boolean {
+		return this.getMeta("strict_mode") === "1";
+	}
+
+	/** Enables or disables the strict profile. */
+	setStrictMode(enabled: boolean): void {
+		this.setMeta("strict_mode", enabled ? "1" : "0");
+	}
+
 	/** Records a credential profile name (its secret lives only in the macOS Keychain). */
 	addCredentialProfile(name: string): void {
 		this.db

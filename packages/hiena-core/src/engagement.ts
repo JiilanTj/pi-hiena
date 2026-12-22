@@ -37,6 +37,7 @@ export function createEngagement(paths: HienaPaths, nameInput: string): Engageme
 	ensureDirectory0700(pathsForEngagement.dir);
 	ensureDirectory0700(pathsForEngagement.exportsDir);
 	ensureDirectory0700(pathsForEngagement.artifactsDir);
+	ensureDirectory0700(pathsForEngagement.sandboxDir);
 	const store = HienaStore.open(pathsForEngagement.dbFile);
 	try {
 		const createdAt = Date.now();

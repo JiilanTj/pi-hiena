@@ -1,6 +1,6 @@
 # Hiena tools
 
-Status: implemented for phases 1-5. Inputs/outputs below describe the implemented model-facing contracts (schemas
+Status: implemented for phases 1-6. Inputs/outputs below describe the implemented model-facing contracts (schemas
 in `packages/hiena-pi/src/tools.ts`; the standalone runtime also adds `subagent`). Exact JSON Schema / TypeBox
 definitions land with the implementation. Tool availability is phased (see [roadmap.md](roadmap.md)); calling an
 unavailable tool returns `not_supported`. Runnable code mode examples are in [recipes.md](recipes.md).
@@ -18,7 +18,7 @@ design (see [security.md](security.md#model-capability-limits)).
 - **Errors** are returned as text starting with `Error [<code>]: <message>` plus `details: { code, ... }`. Codes
   used across tools: `engagement_missing`, `scope_denied`, `rate_limited`, `invalid_arguments`, `not_supported`,
   `browser_unavailable`, `tab_not_found`, `ref_stale`, `flow_not_found`, `evidence_not_found`,
-  `finding_not_found`, `credential_not_found`, `payload_not_found`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
+  `finding_not_found`, `credential_not_found`, `payload_not_found`, `sandbox_unavailable`, `proxy_unavailable`, `service_unavailable`, `internal`. `scope_denied` details include
   `reason` (`not_in_scope`, `method_not_allowed`, `port_not_allowed`, `scheme_not_allowed`,
   `private_address`, `redirect_blocked`) and the normalized URL; blocked actions are audited, never secret.
 - **Engagement** is implicit. `scope_status` returns the active engagement and policy.
@@ -50,6 +50,7 @@ by these limits; they apply to what is returned to the model.
 | `recon_endpoints` scan body / total / recent flows / explicit flowIds | 256 KiB body, 2 MiB total, 50 recent, 100 ids | hard caps |
 | `hiena payload add` set | — | 500 items, 2048 chars/item, 256 KiB input |
 | `fuzz_batch` requests / concurrency / template | 20 requests, 1 concurrent, manual redirects | 100 requests, 8 concurrent (also capped by policy `maxConcurrent`), 4096-char template |
+| `sandbox_exec` command / timeout / output | 30 s timeout, 64 KiB per stream | 8192-char command, 120 s timeout |
 
 ## Tool lifecycle
 
@@ -456,6 +457,36 @@ Missing payload sets return `payload_not_found`; a URL produced by a payload tha
 `scope_denied` with `details.payloadIndex` before any request is sent. Payload set names match
 `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`; items are non-empty, CR/LF-free, at most 2048 characters.
 
+### `sandbox_exec`
+
+Runs a shell command inside a fresh container via the configured local container runtime (`docker` by default;
+image `HIENA_SANDBOX_IMAGE`, default `alpine:3.20`, never pulled: `--pull=never`). The container has
+`--network none`, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids/memory/cpu
+limits, a noexec/nosuid `/tmp` tmpfs, `HOME=/tmp`, host uid/gid mapping where available, and only the engagement's
+`sandbox/` directory bind-mounted read-write at `/work`. Host environment, Hiena home/DB, Chrome profiles, proxy
+CA, and Keychain are not mounted or passed. The command runs as `sh -lc <command>` inside the container argv (never
+a host shell). Stdout/stderr are capped at 64 KiB each; timeout defaults to 30 s (max 120 s); timeout or
+cancellation kills the container and returns flags. Missing runtime/daemon/image returns `sandbox_unavailable`
+(no unsandboxed fallback). Output is untrusted command output; results are audited as `sandbox_exec` with counts
+and exit status, not output contents. Strict profile (`hiena strict on`) removes Pi built-in shell/file tools from
+model exposure; `sandbox_exec` remains the only shell-like tool.
+
+```ts
+{ command: string, timeoutMs?: number }
+→ {
+  exitCode: number | null,        // null on timeout/cancel
+  timedOut: boolean,
+  cancelled: boolean,
+  stdout: string,                 // bounded
+  stderr: string,                 // bounded
+  stdoutTruncated: boolean,
+  stderrTruncated: boolean,
+  durationMs: number,
+  image: string,
+  network: "none"
+}
+```
+
 ## Evidence and finding tools
 
 ### `evidence_save`
@@ -590,6 +621,10 @@ These tools exist only in `apps/hiena`'s Durable runtime, not in the `@pi-hiena/
 not a model tool: the only export path is the user CLI (`hiena export`, see [data-model.md](data-model.md#retention-and-export)),
 audited as `export` with actor `user`.
 
+Scope setup is also not a model tool: in Pi, user interaction (`pihiena`/extension first-prompt editor and
+`/hiena-scope` command, D25) and the CLI (`hiena scope ...`) are the only ways scope changes; the model can only
+read `scope_status`.
+
 ### `subagent`
 
 Available to the lead conversation in `hiena run`/`hiena chat`. Creates a task-owned Durable child conversation
@@ -605,10 +640,10 @@ describe the role; the allowlist is the enforcement.
 | `web` | `scope_status`, all `browser_*` tools, `http_send`, `flow_search`, `flow_get`, `flow_replay`, `flow_diff`, `flow_messages`, `proxy_status`, `recon_endpoints`, `evidence_save`, `evidence_list`, `finding_create`, `finding_update`, `finding_get`, `finding_list` |
 | `validator` | all `recon` tools plus `finding_verify` only |
 
-The lead conversation gets all Hiena tools plus `subagent`; only `validator` and the lead can call
-`finding_verify`, so only those workflows can produce verified findings. Child conversations may be resumed by a
-replay-safe rerun via task ownership; failed or unanswered children return an error result with role/status
-details.
+The lead conversation gets all Hiena tools (including `sandbox_exec`) plus `subagent`; child roles do not get
+`sandbox_exec`; only `validator` and the lead can call `finding_verify`, so only those workflows can produce
+verified findings. Child conversations may be resumed by a replay-safe rerun via task ownership; failed or
+unanswered children return an error result with role/status details.
 
 ```ts
 { role: "recon" | "web" | "validator", task: string }

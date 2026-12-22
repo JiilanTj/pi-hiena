@@ -5,6 +5,7 @@ import { diffFlows, diffInputFromFlow, type FlowDiff } from "../diff.ts";
 import { HienaError, toHienaError } from "../errors.ts";
 import { type HopCheck, sendGuardedRequest } from "../http/client.ts";
 import { clampLimit, LIMITS } from "../limits.ts";
+import { engagementPaths, ensureDirectory0700 } from "../paths.ts";
 import { validatePayloadSetName } from "../payloads/payload-sets.ts";
 import {
 	type PresentedEvidence,
@@ -107,6 +108,8 @@ export async function dispatchToolHandler(
 			return await handleReconEndpoints(service, rawArgs);
 		case "fuzz_batch":
 			return await handleFuzzBatch(service, rawArgs, context);
+		case "sandbox_exec":
+			return await handleSandboxExec(service, rawArgs, context);
 		case "flow_search":
 			return handleFlowSearch(service, rawArgs);
 		case "flow_get":
@@ -923,6 +926,48 @@ async function handleFuzzBatch(service: HienaService, rawArgs: unknown, context:
 		},
 	});
 	return jsonResult(details);
+}
+
+async function handleSandboxExec(
+	service: HienaService,
+	rawArgs: unknown,
+	context: ToolCallContext,
+): Promise<ToolResult> {
+	const args = expectArgs(rawArgs, ["command", "timeoutMs"], "sandbox_exec");
+	const command = requireString(args, "command");
+	if (command.trim() === "") throw new HienaError("invalid_arguments", "command must not be empty");
+	if (command.length > LIMITS.sandboxCommandCharsMax) {
+		throw new HienaError("invalid_arguments", `command exceeds ${LIMITS.sandboxCommandCharsMax} characters`);
+	}
+	const timeoutMs = clampLimit(
+		optionalNumber(args, "timeoutMs"),
+		LIMITS.sandboxTimeoutDefaultMs,
+		1,
+		LIMITS.sandboxTimeoutMaxMs,
+	);
+	const engagement = service.engagement();
+	const workspaceDir = engagementPaths(service.paths, engagement.id).sandboxDir;
+	ensureDirectory0700(workspaceDir);
+	const result = await service.runSandbox({
+		command,
+		workspaceDir,
+		timeoutMs,
+		...(context.signal === undefined ? {} : { signal: context.signal }),
+	});
+	service.audit("agent", "sandbox_exec", {
+		decision: result.cancelled ? "cancelled" : result.timedOut || result.exitCode !== 0 ? "error" : "ok",
+		scopeRevision: engagement.currentScope().revision,
+		detail: {
+			exitCode: result.exitCode,
+			timedOut: result.timedOut,
+			cancelled: result.cancelled,
+			durationMs: result.durationMs,
+			image: result.image,
+			stdoutBytes: Buffer.byteLength(result.stdout, "utf8"),
+			stderrBytes: Buffer.byteLength(result.stderr, "utf8"),
+		},
+	});
+	return jsonResult(result);
 }
 
 function parseFlowFilter(value: unknown): FlowSearchFilter {

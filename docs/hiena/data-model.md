@@ -27,7 +27,8 @@ contract. Security requirements (redaction, permissions, trust boundaries) are i
 $HIENA_HOME/engagements/<engagement-id>/           0700
   hiena.sqlite                                     0600 (+ -wal, -shm while open)
   artifacts/<aa>/<bb>/<sha256>                     0600; aa/bb are the first 2/2 hex pairs of the hash
-  exports/                                         0700; generated exports/reports
+  exports/                                         0700; generated exports/reports (files 0600)
+  sandbox/                                         0700; per-engagement workspace mounted at /work in sandbox containers
 ```
 
 `HIENA_HOME` itself and `profiles/` / `proxy-conf/` are `0700`; `state.json`, `config.json`, lock, and sockets are
@@ -46,7 +47,8 @@ Key/value engagement metadata: `schema_version`, `engagement_id`, `name`, `creat
 (`config_json`: proxy toggle defaults, browser defaults, redaction extras). Schema version 2 adds the
 `credential_profiles` table and the `approval_tools` meta key (JSON array of tool names or `["*"]` gated by the
 standalone runtime's approval hook, user-managed via `hiena approval`). Schema version 3 adds the user-owned
-`payload_sets` table (managed via `hiena payload`) and composite flow-search indexes. The engagement name is a
+`payload_sets` table (managed via `hiena payload`) and composite flow-search indexes. Phase 6 adds the
+`strict_mode` meta key (`"1"`/`"0"`, CLI `hiena strict`, audited `strict_mode_changed`). The engagement name is a
 label; policy lives in `scope_revisions`.
 
 ### `credential_profiles`
@@ -234,7 +236,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `export`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `sandbox_exec`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `export`, `strict_mode_changed`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |

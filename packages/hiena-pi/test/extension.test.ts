@@ -9,9 +9,17 @@ import hiena, { TOOLS } from "../src/index.ts";
 function fakeExtensionApi() {
 	const tools = new Map<string, ToolDefinition>();
 	const handlers = new Map<string, Array<(event: unknown) => unknown>>();
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> | void }>();
+	let activeTools = ["read", "bash", "edit", "write", "scope_status"];
 	const pi = {
 		registerTool(tool: ToolDefinition) {
 			tools.set(tool.name, tool);
+		},
+		registerCommand(
+			name: string,
+			options: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> | void },
+		) {
+			commands.set(name, options);
 		},
 		on(event: string, handler: (event: unknown) => unknown) {
 			const list = handlers.get(event) ?? [];
@@ -19,8 +27,20 @@ function fakeExtensionApi() {
 			handlers.set(event, list);
 			return () => {};
 		},
+		getActiveTools() {
+			return [...activeTools];
+		},
+		setActiveTools(names: string[]) {
+			activeTools = [...names];
+		},
 	} as unknown as ExtensionAPI;
-	return { pi, tools, handlers };
+	return {
+		pi,
+		tools,
+		handlers,
+		commands,
+		activeTools: () => [...activeTools],
+	};
 }
 
 let cleanup: Array<() => Promise<void> | void> = [];
@@ -34,7 +54,7 @@ describe("hiena-pi extension", () => {
 		const fake = fakeExtensionApi();
 		hiena(fake.pi);
 		expect([...fake.tools.keys()].sort()).toEqual(TOOLS.map((tool) => tool.name).sort());
-		expect(fake.tools.size).toBe(29);
+		expect(fake.tools.size).toBe(30);
 		for (const spec of TOOLS) {
 			const registered = fake.tools.get(spec.name);
 			expect(registered?.parameters, spec.name).toBeDefined();
@@ -84,5 +104,176 @@ describe("hiena-pi extension", () => {
 		const audit = service.engagement().store.listAudit();
 		const callAudit = audit.find((event) => event.toolCallId === "call-1");
 		expect(callAudit?.action).toBe("tool_call");
+
+		await service.handleControl("strict_set", { enabled: true });
+		const sessionHandlers = fake.handlers.get("session_start") ?? [];
+		expect(sessionHandlers).toHaveLength(1);
+		await (sessionHandlers[0] as (event: unknown, ctx: unknown) => Promise<void>)({ type: "session_start" }, {});
+		expect(fake.activeTools()).toEqual(TOOLS.map((tool) => tool.name));
+		expect(fake.activeTools()).not.toContain("bash");
+		expect(fake.activeTools()).not.toContain("read");
+		expect(fake.activeTools()).not.toContain("write");
+		expect(fake.activeTools()).not.toContain("edit");
+		expect(fake.activeTools()).toContain("sandbox_exec");
+	});
+
+	it("extracts scope targets from the first user prompt after edit confirmation and supports /hiena-scope", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-pi-scope-"));
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "pi-scope-test");
+		const service = new HienaService({ paths });
+		const server = await startServiceServer(service, paths);
+		cleanup.push(async () => {
+			await server.close();
+			rmSync(dir, { recursive: true, force: true });
+		});
+		const fake = fakeExtensionApi();
+		hiena(fake.pi);
+		const inputHandler = (fake.handlers.get("input") ?? [])[0] as
+			| ((event: unknown, ctx: unknown) => Promise<unknown>)
+			| undefined;
+		expect(inputHandler).toBeDefined();
+		let editorCalls = 0;
+		let editorPrefill = "";
+		let edited = "example.com\n*.example.com";
+		let confirmAnswer = false;
+		const notifications: Array<{ message: string; type?: string }> = [];
+		const ctx = {
+			hasUI: true,
+			ui: {
+				editor: async (_title: string, prefill?: string) => {
+					editorCalls += 1;
+					editorPrefill = prefill ?? "";
+					return edited;
+				},
+				confirm: async () => confirmAnswer,
+				notify: (message: string, type?: string) => {
+					notifications.push({ message, type });
+				},
+			},
+		};
+		const result = await inputHandler?.(
+			{
+				type: "input",
+				source: "interactive",
+				text: "Ada bug bounty. Detail: platform.example. Scope: example.com, *.example.com, https://app.example.com/api",
+			},
+			ctx,
+		);
+		expect(result).toEqual({ action: "continue" });
+		expect(editorCalls).toBe(1);
+		expect(editorPrefill).toContain("example.com");
+		expect(editorPrefill).toContain("*.example.com");
+		expect(editorPrefill).toContain("https://app.example.com/api");
+		const scope = service.engagement().currentScope();
+		expect(scope.policy.rules).toEqual([
+			{ effect: "allow", hosts: ["example.com"] },
+			{ effect: "allow", hosts: ["*.example.com"] },
+		]);
+		expect(
+			service
+				.engagement()
+				.store.listAudit()
+				.some(
+					(event) =>
+						event.action === "scope_revision_created" &&
+						event.actor === "user" &&
+						event.detail?.note === "pi: scope from user prompt",
+				),
+		).toBe(true);
+		expect(notifications.some((entry) => entry.message.includes("Hiena scope disimpan"))).toBe(true);
+
+		// Scope already has allow rules: later prompts do not trigger scope extraction again.
+		await inputHandler?.(
+			{ type: "input", source: "interactive", text: "next prompt https://other.example.com/" },
+			ctx,
+		);
+		expect(editorCalls).toBe(1);
+
+		const command = fake.commands.get("hiena-scope");
+		expect(command).toBeDefined();
+		edited = "127.0.0.1";
+		confirmAnswer = true;
+		await command?.handler("127.0.0.1", ctx);
+		const afterCommand = service.engagement().currentScope();
+		expect(afterCommand.policy.rules).toHaveLength(3);
+		expect(afterCommand.policy.rules[2]).toEqual({ effect: "allow", hosts: ["127.0.0.1"] });
+		expect(afterCommand.policy.network.allowPrivateAddresses).toBe(true);
+		expect(
+			service
+				.engagement()
+				.store.listAudit()
+				.some(
+					(event) =>
+						event.action === "scope_revision_created" &&
+						event.actor === "user" &&
+						event.detail?.note === "pi: scope command",
+				),
+		).toBe(true);
+		await command?.handler("show", ctx);
+		expect(notifications.some((entry) => entry.message.includes("Hiena scope revision"))).toBe(true);
+	});
+
+	it("applies Hiena TUI branding and refreshes the header/status after scope changes", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "hiena-pi-ui-"));
+		vi.stubEnv("HIENA_HOME", dir);
+		vi.stubEnv("HIENA_ENGAGEMENT", "");
+		const paths = resolveHienaPaths(dir);
+		createEngagement(paths, "ui-test");
+		const service = new HienaService({ paths });
+		const server = await startServiceServer(service, paths);
+		cleanup.push(async () => {
+			await server.close();
+			rmSync(dir, { recursive: true, force: true });
+		});
+		const fake = fakeExtensionApi();
+		hiena(fake.pi);
+		const ui = {
+			setHeader: vi.fn(),
+			setStatus: vi.fn(),
+			setTitle: vi.fn(),
+			setWorkingMessage: vi.fn(),
+			setHiddenThinkingLabel: vi.fn(),
+			editor: vi.fn(async () => "example.com\n*.example.com"),
+			confirm: vi.fn(async () => false),
+			notify: vi.fn(),
+		};
+		const ctx = { hasUI: true, mode: "tui", cwd: "/tmp/project-alpha", ui };
+		const sessionHandler = (fake.handlers.get("session_start") ?? [])[0] as (
+			event: unknown,
+			ctx: unknown,
+		) => Promise<void>;
+		await sessionHandler({ type: "session_start" }, ctx);
+
+		expect(ui.setTitle).toHaveBeenCalledWith("Hiena - project-alpha");
+		expect(ui.setWorkingMessage).toHaveBeenCalledWith(expect.stringContaining("Hiena bekerja"));
+		expect(ui.setHiddenThinkingLabel).toHaveBeenCalledWith(expect.stringContaining("Hiena"));
+		expect(ui.setStatus).toHaveBeenCalledWith("hiena", expect.stringContaining("ui-test"));
+		expect(ui.setStatus.mock.calls.at(-1)?.[1]).toContain("scope kosong");
+		expect(ui.setHeader).toHaveBeenCalled();
+
+		const fakeTheme = { fg: (_token: string, text: string) => text, bold: (text: string) => text };
+		const headerFactory = ui.setHeader.mock.calls.at(-1)?.[0] as unknown as (
+			tui: unknown,
+			theme: unknown,
+		) => { render(width: number): string[] };
+		const initialHeader = headerFactory({}, fakeTheme).render(80).join("\n");
+		expect(initialHeader).toContain("HIENA");
+		expect(initialHeader).toContain("engagement ui-test");
+		expect(initialHeader).toContain("Scope kosong");
+
+		const command = fake.commands.get("hiena-scope");
+		await command?.handler("example.com\n*.example.com", ctx);
+		expect(ui.setStatus.mock.calls.at(-1)?.[1]).toContain("2 allow/0 deny");
+		expect(ui.setStatus.mock.calls.at(-1)?.[1]).toContain("scope r2");
+		const updatedHeaderFactory = ui.setHeader.mock.calls.at(-1)?.[0] as unknown as (
+			tui: unknown,
+			theme: unknown,
+		) => { render(width: number): string[] };
+		const updatedHeader = updatedHeaderFactory({}, fakeTheme).render(80).join("\n");
+		expect(updatedHeader).toContain("2 allow");
+		expect(updatedHeader).not.toContain("Scope kosong");
 	});
 });

@@ -1,7 +1,8 @@
 # Hiena security model
 
 Status: binding rules for Hiena code and docs. A change that weakens any rule here needs an entry in
-[decisions.md](decisions.md) first and an update to this document.
+[decisions.md](decisions.md) first and an update to this document. Phase 6 review results and the exact residual
+risk list are in [security-review.md](security-review.md).
 
 Hiena's threat model differs from a coding agent's in one important way: the target application is adversarial
 input. Bug-hunting agents read attacker-controlled HTML, JavaScript, JSON, headers, and error messages while
@@ -46,7 +47,9 @@ Requirements:
 
 - **Service-enforced and default-deny.** Every check runs in `@pi-hiena/core` inside the service, before bytes
   are sent or a navigation is committed. An empty scope allows nothing. There is no tool argument that bypasses
-  scope, no "force" or "debug" flag, and no model tool that changes scope or selects another engagement.
+  scope, no "force" or "debug" flag, and no model tool that changes scope or selects another engagement. User
+  scope actions outside the CLI are limited to trusted Pi extension interaction (first-prompt editor + explicit
+  save, `/hiena-scope`) through user-only control actions; the model cannot call control actions (D25).
 - **Deny-wins rules.** Scope policy is a versioned list of host/scheme/port/path/method matchers plus limits;
   any matching deny rule denies. Rules have no regex. Normalization and matching are defined in
   [data-model.md](data-model.md#scope-policy).
@@ -72,8 +75,11 @@ Requirements:
   URL, method, flow id when sent, scope revision, and denial reason.
 
 Not enforced by scope: what the user themselves browses in a dedicated profile outside tool-triggered actions
-(page scripts run on their own), arbitrary `bash` commands (see below), and traffic the user routes through the
-proxy manually. The proxy is passive capture; it does not turn scope into an OS egress firewall.
+(page scripts run on their own), Pi's own built-in tools outside strict mode (see below), and traffic the user
+routes through the proxy manually. The proxy is passive capture; it does not turn scope into an OS egress
+firewall. `sandbox_exec` has no network namespace at all (`--network none`), so its commands cannot reach
+in-scope or out-of-scope hosts; network work must use Hiena's scope-checked tools. `recon_endpoints` performs no
+network I/O.
 
 ## Secret handling and redaction
 
@@ -106,6 +112,13 @@ exposure documented as a platform caveat. Non-macOS systems cannot add or read c
 **Rule S4 — no secrets in errors or audit args.** Error messages, exception text, and audit `args_redacted`
 pass the same redactor. Auth profile values and proxy CA material never enter tool args or logs. A failure to
 redact must fail the tool call, not leak the value.
+
+**Legacy Pi migration (D26).** `pihiena` reads the legacy `~/.pi/agent/auth.json` and `models.json` only to copy
+them one way into `$HIENA_HOME/agent` (0700 dirs, 0600 files) when the target file is missing, and copies only
+whitelisted model-default keys from the legacy `settings.json`. Values are never printed, logged, audited, sent
+to the model, or passed in argv. `PI_SKIP_VERSION_CHECK=1` only suppresses Pi's update-check network calls in the
+`pihiena` child process. The Hiena TUI branding hooks (`setHeader`, `setStatus`, `setTitle`, working/thinking
+labels) only display engagement/scope summaries; they add no model capability and do not change scope checks.
 
 A page snapshot or response body may contain secrets the target itself displays (tokens, personal data). That is
 target content the agent is expected to reason about; it is distinct from the session credentials in S1-S4.
@@ -140,8 +153,11 @@ model tool exports reports or returns raw captured data.
 
 The model's tools are an explicit allowlist. These are never model tools: scope mutation, engagement switch,
 audit modification, raw secret fetch, credential creation/read, CA trust/install, proxy start/stop/reconfigure,
-arbitrary CDP/eval, package install, and direct SQLite access. The model can read `scope_status`; that is the
-only scope-related tool.
+arbitrary CDP/eval, package install, report export, and direct SQLite access. The model can read `scope_status`;
+that is the only scope-related tool. The only shell-like tool is `sandbox_exec` (D23): it runs only inside a fresh
+network-none container with read-only rootfs, dropped capabilities, no-new-privileges, resource limits, and only
+the per-engagement `sandbox/` workspace mounted; it never falls back to a host shell and returns
+`sandbox_unavailable` when the container runtime/image is missing.
 
 Finding transitions are constrained by the service: `verified` is set only by a passing `finding_verify`, which
 performs a fresh scope-checked replay and evaluates a fixed predicate (`status`, `header_contains`,
@@ -178,12 +194,18 @@ Be explicit about what Hiena does not contain:
 - **Pi extensions run in-process** with the same OS permissions as Pi. `@pi-hiena/pi` is trusted code; any other
   extension or package the user loads can read the user's files, including `$HIENA_HOME`, or call the service
   socket. Only install trusted extensions.
-- **Pi coding tools are unrestricted.** If `bash`, `read`, `write`, or `edit` are enabled, the model can run
-  arbitrary local commands and network requests outside Hiena, including `curl` to out-of-scope hosts. Hiena's
-  scope is not an OS sandbox. A "strict" profile without built-in coding tools is a roadmap item; real
-  containment of shell execution needs a sandbox/VM (phase 6 via `packages/env`/remote env or a container).
-  The Pi adapter documents how to disable built-in tools for strict engagements when that option exists; until
-  then, treat scope enforcement as applying to Hiena-mediated actions.
+- **Pi coding tools are unrestricted outside strict mode.** If `bash`, `read`, `write`, or `edit` are enabled and
+  the engagement's `strict_mode` is off, the model can run arbitrary local commands and network requests outside
+  Hiena, including `curl` to out-of-scope hosts. Hiena's scope is not an OS sandbox. With strict mode on,
+  `@pi-hiena/pi` restricts Pi's active tools to Hiena's tools on `session_start` (removing built-in shell/file,
+  MCP, and codemode exposure from the model); Pi users should also pass `--no-builtin-tools --no-mcp` as defense
+  in depth. This is tool filtering, not OS isolation: Pi's process and separately loaded extensions remain
+  trusted, and same-user processes can still run host commands.
+- **Container sandbox (`sandbox_exec`) shares the host kernel and trusts the container runtime/daemon.**
+  Isolation is bounded by Docker/Podman/VM correctness and configuration; a daemon compromise or container escape
+  breaks it. The sandbox image is user-chosen and trusted (`--pull=never` prevents image pulls); only
+  `$HIENA_HOME/engagements/<id>/sandbox/` is mounted read-write, and Hiena does not read or execute files left
+  there. Workspace disk usage is unbounded. Timeout/cancel container cleanup is best-effort.
 - **Chrome is a separate process** but runs as the user with the user's profile access (dedicated profile only,
   or explicitly shared tabs in personal mode). Chrome's own security boundary protects the profile; Hiena adds
   no sandbox around Chrome.
@@ -215,7 +237,8 @@ requests, `scope_denied`, `credential_used`, `credential_added`, `credential_rem
 `handshake_failed`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`, `finding_status_changed`,
 `finding_verified`, `capture_dropped`, `gc`, `export` (detail includes report format, raw flag, and counts),
 `inspector_started`/`stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped`,
-`approval_policy_changed`, `payload_set_added`/`removed`, and `fuzz_batch`. Full table in
+`approval_policy_changed`, `payload_set_added`/`removed`, `fuzz_batch`, `sandbox_exec` (exit code, timeout/cancel,
+duration, image, output sizes), and `strict_mode_changed`. Full table in
 [data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules
@@ -226,9 +249,13 @@ requests, `scope_denied`, `credential_used`, `credential_added`, `credential_rem
 - Any code path that sends bytes or navigates a browser calls the scope engine first. Scope decisions are a
   typed result carrying the reason; there is no boolean helper that skips checks.
 - New tool fields cannot add: scope/engagement selection, redaction off-switches, raw-secret flags, arbitrary
-  URL fetch outside the guarded client/browser guard, rate-limit overrides, or shell execution. `fuzz_batch`
-  runs only with existing user-owned payload sets, preflights scope rules for every generated URL before sending,
-  and still passes every request through `admitAction` (scope + rate/concurrency) and the guarded HTTP client.
+  URL fetch outside the guarded client/browser guard, rate-limit overrides, unsandboxed shell execution, or a
+  sandbox network override. `fuzz_batch` runs only with existing user-owned payload sets, preflights scope rules
+  for every generated URL before sending, and still passes every request through `admitAction` (scope +
+  rate/concurrency) and the guarded HTTP client. `sandbox_exec` must keep `--network none`, read-only rootfs,
+  capability drops, no-new-privileges, output/time caps, and only the engagement sandbox workspace mount; any
+  change to those flags needs a decision entry and a canary test run. See
+  [security-review.md](security-review.md) for the phase 6 residual-risk list.
 - Scope tests must cover, at minimum: default deny; allow/deny precedence; wildcard vs apex; ports/schemes;
   path prefixes; method defaults and explicit write methods; IDN/punycode and mixed case; trailing dots;
   IPv4/IPv6 literals and IPv4-mapped IPv6; loopback/private/link-local/metadata ranges; DNS rebinding pinning;
