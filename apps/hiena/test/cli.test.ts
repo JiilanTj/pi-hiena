@@ -357,6 +357,39 @@ describe("hiena CLI", () => {
 			expect(await runCli(["inspector", "stop"], inspectorStop.io)).toBe(0);
 			expect(JSON.parse(inspectorStop.stdout())).toEqual({ stopped: true });
 
+			const exportRedacted = captureIo();
+			expect(await runCli(["export", "--format", "json", "--out", "cli-redacted.json"], exportRedacted.io)).toBe(0);
+			const exported = JSON.parse(exportRedacted.stdout()) as {
+				fileName: string;
+				file: string;
+				format: string;
+				raw: boolean;
+				findings: number;
+				evidence: number;
+				flows: number;
+			};
+			expect(exported).toMatchObject({
+				fileName: "cli-redacted.json",
+				format: "json",
+				raw: false,
+				findings: 0,
+				evidence: 0,
+				flows: 0,
+			});
+			expect(existsSync(exported.file)).toBe(true);
+			expect(JSON.parse(readFileSync(exported.file, "utf8"))).toMatchObject({
+				raw: false,
+				engagement: { name: "phase3-test" },
+			});
+			const exportRaw = captureIo();
+			expect(await runCli(["export", "--format", "markdown", "--raw", "--out", "cli-raw.md"], exportRaw.io)).toBe(0);
+			const rawExport = JSON.parse(exportRaw.stdout()) as { file: string; raw: boolean };
+			expect(rawExport.raw).toBe(true);
+			expect(readFileSync(rawExport.file, "utf8")).toContain("Mode: raw (unredacted)");
+			const exportBad = captureIo();
+			expect(await runCli(["export", "--format", "html"], exportBad.io)).toBe(1);
+			expect(exportBad.stderr()).toContain("Error [invalid_arguments]");
+
 			const runWithoutModel = captureIo();
 			expect(await runCli(["run", "hello"], runWithoutModel.io)).toBe(1);
 			expect(runWithoutModel.stderr()).toContain("Specify --model");

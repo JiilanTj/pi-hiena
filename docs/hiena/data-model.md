@@ -77,7 +77,8 @@ a batch appear in that tool call's arguments inside the `fuzz_batch` tool result
 
 The standalone Durable runtime stores its tables in the same `hiena.sqlite` under the table prefix `durable`
 (e.g. `durable_conversations`, `durable_entries`, `durable_tasks`, `durable_submissions`), created by
-`@earendil-works/pi-durable`; Hiena's own tables keep their unprefixed names.
+`@earendil-works/pi-durable`; Hiena's own tables keep their unprefixed names. In phase 5, subagent
+conversations use the same durable tables with `ownerTaskId` ownership links; no extra Hiena tables are added.
 
 ### `scope_revisions`
 
@@ -233,7 +234,7 @@ Validation rows are append-only. Setting `verified` requires the latest validati
 | `seq` | INTEGER PK AUTOINCREMENT | monotonic |
 | `at` | INTEGER | epoch ms |
 | `actor` | TEXT | `agent` \| `user` \| `system` |
-| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
+| `action` | TEXT | e.g. `tool_call`, `network_request`, `scope_denied`, `scope_revision_created`, `credential_used`, `credential_added`, `credential_removed`, `approval_policy_changed`, `payload_set_added`, `payload_set_removed`, `fuzz_batch`, `evidence_created`, `finding_created`, `finding_status_changed`, `finding_verified`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`, `proxy_stopped`, `proxy_exited`, `proxy_handshake_failed`, `ca_trusted`, `ca_untrusted`, `capture_dropped`, `gc`, `export`, `inspector_started`, `inspector_stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped` |
 | `session_id` | TEXT NULL | adapter session id |
 | `tool_call_id` | TEXT NULL | Pi tool call id |
 | `args_redacted_json` | TEXT NULL | arguments through the redactor |
@@ -366,5 +367,20 @@ Applied at every model-visible boundary (tool text, details, errors, console out
 ## Retention and export
 
 No automatic deletion. `hiena engagement delete` removes the whole directory after confirmation. `hiena gc`
-(phase 2+) removes artifacts unreferenced by any flow/evidence and their rows. `hiena export` (phase 5) writes
-JSON/Markdown reports into `exports/` from findings, evidence, and referenced flows, redacted by default.
+(phase 2+) removes artifacts unreferenced by any flow/evidence and their rows.
+
+`hiena export [--format markdown|json] [--raw] [--out <name>] [--finding <id>...]` (phase 5, service control
+action `report_export`, actor `user`, audited as `export`) writes a report into the engagement's `exports/`
+directory at mode `0600` (atomic write). `--format` defaults to `markdown`; `--out` accepts only a safe basename
+(`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, no `..`); without `--out` the file is `report-<generatedAt>.<md|json>`.
+`--finding` filters to explicit finding ids (missing id returns `finding_not_found`).
+
+Both formats derive from one report document (`schemaVersion: 1`): `engagement { id, name, scopeRevision }`,
+`findings` (presented finding fields plus `validation` when verified), `evidence` (ids, titles, notes, digests,
+`flowIds`, `artifactHashes`), `validations`, `flows` (all flows referenced by evidence refs and validation
+source/replay flows, in id order), and `artifacts` (metadata `{ hash, size, mime }` for evidence artifact refs).
+Default exports (`raw: false`) redact sensitive headers with the fixed/extra redactor and embed bounded body
+previews (`kind: text` with preview data, `kind: binary` metadata, or `unavailable`). `--raw` (`raw: true`) is the
+only path that embeds raw headers and full stored bodies (text as UTF-8, binary as base64, with stored-truncation
+flags); it is explicit CLI-only and audited with `raw: true` in the `export` detail. Report JSON/Markdown files are
+never exposed through model tools or the inspector.

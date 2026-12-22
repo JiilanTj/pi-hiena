@@ -27,6 +27,7 @@ import {
 	type ProxyManagerStatus,
 	type ProxyWsMessageInput,
 } from "../proxy/proxy-manager.ts";
+import { generateReport, type ReportFormat } from "../report/report.ts";
 import { checkScopeUrl, type ResolveHost, type ScopeCheck } from "../scope/check.ts";
 import type { NormalizedUrl } from "../scope/policy.ts";
 import { RateLimiter } from "../scope/rate-limit.ts";
@@ -882,6 +883,63 @@ export class HienaService {
 				detail: { name, removed },
 			});
 			return { removed };
+		}
+		if (action === "report_export") {
+			const engagement = await this.refreshEngagement();
+			const controlArgs = args === undefined ? {} : expectControlRecord(args);
+			for (const key of Object.keys(controlArgs)) {
+				if (key !== "format" && key !== "raw" && key !== "out" && key !== "findingIds") {
+					throw new HienaError("invalid_arguments", `Unknown control argument: ${key}`);
+				}
+			}
+			let format: ReportFormat = "markdown";
+			if (controlArgs.format !== undefined) {
+				if (controlArgs.format !== "markdown" && controlArgs.format !== "json") {
+					throw new HienaError("invalid_arguments", "format must be markdown or json");
+				}
+				format = controlArgs.format;
+			}
+			let raw = false;
+			if (controlArgs.raw !== undefined) {
+				if (typeof controlArgs.raw !== "boolean") {
+					throw new HienaError("invalid_arguments", "raw must be a boolean");
+				}
+				raw = controlArgs.raw;
+			}
+			let out: string | undefined;
+			if (controlArgs.out !== undefined) {
+				if (typeof controlArgs.out !== "string") throw new HienaError("invalid_arguments", "out must be a string");
+				out = controlArgs.out;
+			}
+			let findingIds: string[] | undefined;
+			if (controlArgs.findingIds !== undefined) {
+				if (
+					!Array.isArray(controlArgs.findingIds) ||
+					controlArgs.findingIds.some((entry) => typeof entry !== "string")
+				) {
+					throw new HienaError("invalid_arguments", "findingIds must be an array of strings");
+				}
+				findingIds = controlArgs.findingIds as string[];
+			}
+			const result = await generateReport(engagement, {
+				format,
+				raw,
+				...(out === undefined ? {} : { out }),
+				...(findingIds === undefined ? {} : { findingIds }),
+			});
+			this.audit("user", "export", {
+				decision: "ok",
+				scopeRevision: engagement.currentScope().revision,
+				detail: {
+					file: result.file,
+					format: result.format,
+					raw: result.raw,
+					findings: result.findings,
+					evidence: result.evidence,
+					flows: result.flows,
+				},
+			});
+			return controlJson(result);
 		}
 		throw new HienaError("not_supported", `Unknown control action: ${action}`);
 	}

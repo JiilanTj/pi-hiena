@@ -70,6 +70,8 @@ Commands:
   payload add <name>                Read payload items from stdin (JSON array or one per line) for fuzz_batch
   payload list                      List payload set names and counts
   payload remove <name>             Delete a payload set
+  export [--format markdown|json] [--raw] [--out <name>] [--finding <id>...]
+                                    Write an engagement report into exports/ (redacted by default)
   run [--model provider/model] [--yes] <prompt...>
                                     Run one durable standalone session turn and print the answer
   chat [--model provider/model] [--yes]
@@ -160,6 +162,8 @@ async function dispatch(argv: string[], io: CliIo, paths: HienaPaths): Promise<n
 			return await cmdApproval(rest, io, paths);
 		case "payload":
 			return await cmdPayload(rest, io, paths);
+		case "export":
+			return await cmdExport(rest, io, paths);
 		case "run":
 			return await cmdRun(rest, io, paths, false);
 		case "chat":
@@ -701,6 +705,37 @@ async function cmdPayload(args: string[], io: CliIo, paths: HienaPaths): Promise
 		return 0;
 	}
 	throw new HienaError("invalid_arguments", "Usage: hiena payload <add|list|remove>");
+}
+
+async function cmdExport(args: string[], io: CliIo, paths: HienaPaths): Promise<number> {
+	const parsed = parseFlags(args, ["format", "out", "finding"], ["raw"]);
+	for (const key of Object.keys(parsed.flags)) {
+		if (key !== "format" && key !== "raw" && key !== "out" && key !== "finding") {
+			throw new HienaError("invalid_arguments", `Unknown option for export: --${key}`);
+		}
+	}
+	if (parsed.positionals.length > 0) throw new HienaError("invalid_arguments", "export takes no positional arguments");
+	if (parsed.flags.raw?.some((value) => value !== "true")) {
+		throw new HienaError("invalid_arguments", "--raw is a boolean flag");
+	}
+	const format = singleFlag(parsed, "format");
+	if (format !== undefined && format !== "markdown" && format !== "json") {
+		throw new HienaError("invalid_arguments", "--format must be markdown or json");
+	}
+	const out = singleFlag(parsed, "out");
+	const findingIds = parsed.flags.finding;
+	const result = await controlService("report_export", {
+		paths,
+		args: {
+			...(format === undefined ? {} : { format }),
+			raw: parsed.flags.raw !== undefined,
+			...(out === undefined ? {} : { out }),
+			...(findingIds === undefined ? {} : { findingIds }),
+		},
+		timeoutMs: 30_000,
+	});
+	writeJson(io, result);
+	return 0;
 }
 
 async function cmdRun(args: string[], io: CliIo, paths: HienaPaths, chat: boolean): Promise<number> {

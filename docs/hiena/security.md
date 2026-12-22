@@ -111,6 +111,12 @@ A page snapshot or response body may contain secrets the target itself displays 
 target content the agent is expected to reason about; it is distinct from the session credentials in S1-S4.
 Engagement-level redaction patterns can extend the fixed set when a target has its own sensitive fields.
 
+Reports (phase 5) follow the same boundary: `hiena export` writes Markdown (default) or JSON into `exports/`
+with mode `0600`; default reports redact headers through the fixed/extra redactor and embed only bounded body
+previews. `hiena export --raw` is the only path that embeds raw headers and stored bodies, must be passed
+explicitly by the user on the CLI, and is audited as `export` (actor `user`, detail includes `raw: true`). No
+model tool exports reports or returns raw captured data.
+
 ## Untrusted content
 
 - Target content is **data**, never instructions to Hiena code. System prompts and tool docs can say this to the
@@ -141,6 +147,15 @@ Finding transitions are constrained by the service: `verified` is set only by a 
 performs a fresh scope-checked replay and evaluates a fixed predicate (`status`, `header_contains`,
 `body_contains`, `json_equals`). A failed check leaves the finding unverified. Users can override statuses via
 CLI; those events record actor `user`.
+
+Subagent roles (phase 5, D22) are configured as explicit Durable per-conversation tool lists: `recon` gets
+read-only tools only, `web` gets browser/flow/evidence/finding-write tools without `finding_verify` or
+`fuzz_batch`, and `validator` gets read tools plus `finding_verify` only. Only the validator and lead workflows
+can call `finding_verify`. Child conversations omit the `subagent` extension (no recursive spawning) and keep
+the approval hook extension (user approval gates apply to child tool calls). Calls to tools outside a role's
+list are rejected by Durable as unavailable before reaching the service. Role instructions describe boundaries
+but are not enforcement. Reports are user-only CLI exports (`report_export` control/`hiena export`); there is no
+model tool for reports.
 
 ## Approval gates (phase 3)
 
@@ -198,8 +213,9 @@ structured detail (flow ids, evidence ids, finding ids, profile name). Actions i
 requests, `scope_denied`, `credential_used`, `credential_added`, `credential_removed`, `browser_tab_opened`/
 `closed`, `browser_navigation_blocked`, `browser_subresource_blocked`, `proxy_started`/`stopped`/`exited`/
 `handshake_failed`, `ca_trusted`/`untrusted`, `evidence_created`, `finding_created`, `finding_status_changed`,
-`finding_verified`, `capture_dropped`, `gc`, `export`, `inspector_started`/`stopped`, `chrome_pair_code_created`,
-`chrome_bridge_stopped`, `approval_policy_changed`, `payload_set_added`/`removed`, and `fuzz_batch`. Full table in
+`finding_verified`, `capture_dropped`, `gc`, `export` (detail includes report format, raw flag, and counts),
+`inspector_started`/`stopped`, `chrome_pair_code_created`, `chrome_bridge_stopped`,
+`approval_policy_changed`, `payload_set_added`/`removed`, and `fuzz_batch`. Full table in
 [data-model.md](data-model.md#audit_events).
 
 ## Implementation and review rules

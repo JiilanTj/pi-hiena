@@ -625,6 +625,17 @@ export class HienaStore {
 		return row !== undefined;
 	}
 
+	/** Reads one artifact's metadata, or undefined when the hash has no row. */
+	getArtifact(hash: string): { hash: string; size: number; mime: string | null } | undefined {
+		const row = this.db.prepare("SELECT hash, size, mime FROM artifacts WHERE hash = ?").get(hash) as Row | undefined;
+		if (row === undefined) return undefined;
+		return {
+			hash: stringField(row, "hash"),
+			size: numberField(row, "size"),
+			mime: nullableStringField(row, "mime"),
+		};
+	}
+
 	createEvidence(titleInput: string, noteInput: string, refs: EvidenceRef[]): EvidenceRecord {
 		const title = titleInput.trim();
 		const note = noteInput;
@@ -698,6 +709,19 @@ export class HienaStore {
 		const records: EvidenceRecord[] = [];
 		for (const id of ids) {
 			const record = this.getEvidence(id);
+			if (record !== undefined) records.push(record);
+		}
+		return records;
+	}
+
+	/** Lists every evidence record, oldest first (used by report exports). */
+	listAllEvidence(): EvidenceRecord[] {
+		const rows = this.db
+			.prepare("SELECT evidence_id FROM evidence ORDER BY created_at ASC, evidence_id ASC")
+			.all() as Row[];
+		const records: EvidenceRecord[] = [];
+		for (const row of rows) {
+			const record = this.getEvidence(stringField(row, "evidence_id"));
 			if (record !== undefined) records.push(record);
 		}
 		return records;
@@ -877,6 +901,19 @@ export class HienaStore {
 		return results;
 	}
 
+	/** Lists every finding, oldest first (used by report exports). */
+	listAllFindings(): FindingRecord[] {
+		const rows = this.db
+			.prepare("SELECT finding_id FROM findings ORDER BY created_at ASC, finding_id ASC")
+			.all() as Row[];
+		const results: FindingRecord[] = [];
+		for (const row of rows) {
+			const finding = this.getFinding(stringField(row, "finding_id"));
+			if (finding !== undefined) results.push(finding);
+		}
+		return results;
+	}
+
 	insertValidation(input: {
 		findingId: string;
 		sourceFlowId: string;
@@ -922,6 +959,30 @@ export class HienaStore {
 			check: input.check,
 			passed: input.passed,
 			detail: input.detail,
+		};
+	}
+
+	/** Reads one validation record by id, or undefined when missing. */
+	getValidation(validationId: string): ValidationRecord | undefined {
+		const row = this.db.prepare("SELECT * FROM validations WHERE validation_id = ?").get(validationId) as
+			| Row
+			| undefined;
+		if (row === undefined) return undefined;
+		let check: ValidationCheck;
+		try {
+			check = JSON.parse(stringField(row, "check_json")) as ValidationCheck;
+		} catch {
+			throw new HienaError("internal", `Validation is corrupt: ${validationId}`);
+		}
+		return {
+			validationId: stringField(row, "validation_id"),
+			findingId: stringField(row, "finding_id"),
+			createdAt: numberField(row, "created_at"),
+			sourceFlowId: stringField(row, "source_flow_id"),
+			replayFlowId: stringField(row, "replay_flow_id"),
+			check,
+			passed: numberField(row, "passed") === 1,
+			detail: stringField(row, "detail"),
 		};
 	}
 

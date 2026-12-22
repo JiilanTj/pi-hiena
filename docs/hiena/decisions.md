@@ -249,8 +249,9 @@ user approval gates for configured high-impact tools on top of `@earendil-works/
 **Decision:** `apps/hiena/src/runtime.ts` opens one Durable `Harness` over the engagement's `hiena.sqlite` using
 `openNodeSqliteStorage(file, { prefix: "durable" })` and one root conversation per engagement; model catalog
 comes from `@earendil-works/pi-ai` built-in providers (`--model provider/modelId` or `HIENA_MODEL`). Hiena's
-tool schemas (29 as of phase 4) are shared from `@pi-hiena/pi/tools` and registered as a Durable extension whose executes forward to
-the service socket via `callServiceTool` (no policy state in the runtime). Approval gates are configured by the
+29 shared tool schemas (as of phase 4) are registered from `@pi-hiena/pi/tools` as the `hiena-tools` extension
+whose executes forward to the service socket via `callServiceTool` (no policy state in the runtime); phase 5
+adds the runtime-only `subagent` orchestration tool (D22). Approval gates are configured by the
 user with `hiena approval set --tool <name> ...` (or `"*"`), stored as engagement meta `approval_tools` (empty by
 default); the model cannot change this list. A `beforeTool` hook on `ToolTask` checks the list at call time and
 parks gated calls by sleeping on the `hiena.approval` signal (`{ allow: boolean }`) keyed by
@@ -408,3 +409,39 @@ provider) are tracked in Phase 7 rather than blocking earlier phases.
 
 **Consequences:** automated suites stay hermetic and offline; release claims depend on Phase 7 completing the
 manual script; roadmap phases after 3 are not blocked on a human or paid provider.
+
+## D22 — Phase 5 roles, report export formats, and raw-export boundary
+
+**Status:** accepted (2026-12-22).
+
+**Context:** Phase 5 adds Durable subagent roles with enforced tool allowlists, approval-gate integration, and a
+report generator. Open question 6 of design.md asks for report formats and whether raw request/response data is
+embedded.
+
+**Decision:** The standalone runtime installs a `subagent` tool available to the lead agent; model-supplied role
+names choose one of three fixed child roles (`recon`, `web`, `validator`). Each child is a task-owned Durable
+conversation configured at creation with an explicit allowlist of Hiena tool registrations and without the
+`subagent` extension (no recursive delegation): `recon` gets read-only tools (`scope_status`, `flow_search`,
+`flow_get`, `flow_diff`, `flow_messages`, `proxy_status`, `recon_endpoints`, `evidence_list`, `finding_get`,
+`finding_list`); `web` gets `scope_status`, the browser tools, `http_send`, `flow_search`/`flow_get`/`flow_replay`/`flow_diff`/
+`flow_messages`, `proxy_status`, `recon_endpoints`, `evidence_save`, `evidence_list`, `finding_create`/`_update`/
+`_get`/`_list`; `validator` gets the read tools plus `finding_verify` only. The lead conversation has all Hiena
+tools plus `subagent`. `finding_verify` is therefore available only to `validator` and the lead; `recon` and `web`
+cannot verify findings. The existing `beforeTool` approval hook is installed in every child conversation, so user
+allow/deny gates (including gating `subagent`, `finding_verify`, or any tool) apply uniformly. Role instructions
+describe each role's boundaries but enforcement is the configured tool list. Child answers are returned as text;
+child conversations are linked by task ownership and visible in the task graph.
+
+Reports are user-driven CLI exports (`hiena export [--format markdown|json] [--raw] [--out <basename>] [--finding <id>...]`),
+served by a user-only service control action `report_export` and audited as `export` (actor `user`, detail includes
+format/raw/counts). Markdown is the human-readable default and JSON is the machine-readable format; both derive
+from one report document containing engagement metadata, findings (with validation records), evidence, referenced
+flows, and referenced artifact metadata. Default exports redact sensitive headers through the fixed redactor and
+bounded body previews; `--raw` is the only path that embeds raw headers and stored bodies (text as UTF-8, binary
+as base64, with stored-truncation flags) and requires the explicit CLI flag. Report files are written atomically
+under `exports/` with mode `0600`; `--out` accepts only a safe basename. No model tool exports reports or returns
+raw data.
+
+**Consequences:** verification privilege is enforced by Durable's per-conversation tool list (tested); web and
+recon subagents can be delegated browser/recon work without gaining `finding_verify`; reports are Markdown/JSON
+only (no HTML in phase 5); raw exports are explicit, audited, and stay in the user's engagement directory.

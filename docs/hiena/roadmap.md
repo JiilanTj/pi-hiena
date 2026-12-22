@@ -16,7 +16,7 @@ Foundation reminder: keep upstream Pi packages untouched unless a decision recor
 | 2 | Proxy and traffic depth | mitmproxy sidecar, proxy capture, CA commands, WebSocket messages, proxy status, drop metrics, optional subresource blocking (implemented 2026-12-22) |
 | 3 | Standalone app, inspector, credentials, personal Chrome | Durable runtime, local web inspector, Keychain credential profiles, MV3 extension tab sharing, approval gates (implemented 2026-12-22) |
 | 4 | Recon and controlled fuzzing | `recon_endpoints`, bounded fuzz/replay batches, code mode recipe examples (implemented 2026-12-22) |
-| 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export |
+| 5 | Multi-agent and reporting | Durable subagent allowlists (lead/recon/web/validator), report export (implemented 2026-12-22) |
 | 6 | Isolation and macOS hardening | Sandboxed shell/VM execution for untrusted work, strict profile, packaging |
 | 7 | Human-in-the-loop E2E acceptance | Manual script for checks needing a person: Chrome extension pairing/sharing, login/MFA/CAPTCHA, CA trust prompt, real-provider standalone runtime, packaging smoke (D21) |
 
@@ -191,6 +191,27 @@ rate/concurrency limits, stops on cancel, records every request, never leaves sc
 against the fixture server.
 
 ## Phase 5: multi-agent and reporting
+
+Status: implemented 2026-12-22. Implementation notes: `apps/hiena/src/runtime.ts` installs a runtime-only
+`subagent(role, task)` tool on the lead conversation plus fixed role allowlists (`SUBAGENT_ROLE_TOOLS`): `recon`
+(read-only tools including `recon_endpoints`), `web` (browser tools, `http_send`, flow read/replay/diff/messages,
+`recon_endpoints`, evidence/finding create/update/reads; no `finding_verify` or `fuzz_batch`), and `validator`
+(read tools plus `finding_verify`). Each child conversation is task-owned and configured in its creation commit
+with `configure(tx, id, { extensions, tools, instructions })`, excluding the `subagent` extension so children
+cannot spawn further subagents; the approval `beforeTool` hook extension is inherited by every child, so user
+gates apply to child tool calls too. `subagent` is replay-safe (owner-task lookup), returns the child's final
+answer and `{ conversationId, role, status }` details, and errors cleanly for unavailable/failed children.
+Reports: `packages/hiena-core/src/report/report.ts` plus control action `report_export` and CLI
+`hiena export [--format markdown|json] [--raw] [--out <name>] [--finding <id>...]`; Markdown is the default,
+JSON is schema version 1, both include engagement metadata, findings with validation records, evidence,
+referenced flows, and artifact metadata. Redacted exports mask fixed/extra sensitive headers and cap body
+previews; `--raw` (explicit CLI flag) embeds raw headers and full stored bodies (UTF-8/base64) with truncation
+flags. Files are written atomically under the engagement's `exports/` dir with mode 0600; `--out` is restricted
+to a safe basename; every export is audited as `export` (actor user, detail includes format/raw/counts). Tests:
+`apps/hiena/test/roles.test.ts` verifies each role's exact offered tools, rejects out-of-allowlist calls without
+reaching the service, verifies a finding through the validator role, and checks approval gating inside a child;
+`packages/hiena-core/test/report.test.ts` checks redaction, references, raw export, modes, validation errors, and
+audit. Decision D22 records allowlists, formats, and raw-export boundary.
 
 Deliverables: Durable subagent roles with tool allowlists (recon: read tools; web: browser/flow tools;
 validator: `finding_verify`/reads only; lead: orchestration), approval gate integration, report generator

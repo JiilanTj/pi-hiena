@@ -1,9 +1,9 @@
 # Hiena tools
 
-Status: implemented for phases 1-4. Inputs/outputs below describe the implemented model-facing contracts (schemas
-in `packages/hiena-pi/src/tools.ts`); exact JSON Schema / TypeBox definitions land with the implementation. Tool
-availability is phased (see [roadmap.md](roadmap.md)); calling an unavailable tool returns `not_supported`.
-Runnable code mode examples are in [recipes.md](recipes.md).
+Status: implemented for phases 1-5. Inputs/outputs below describe the implemented model-facing contracts (schemas
+in `packages/hiena-pi/src/tools.ts`; the standalone runtime also adds `subagent`). Exact JSON Schema / TypeBox
+definitions land with the implementation. Tool availability is phased (see [roadmap.md](roadmap.md)); calling an
+unavailable tool returns `not_supported`. Runnable code mode examples are in [recipes.md](recipes.md).
 
 All tools act on the single active engagement of the service. There is no `engagement` parameter anywhere, by
 design (see [security.md](security.md#model-capability-limits)).
@@ -583,6 +583,38 @@ Checks (tagged union, `kind` field):
 
 A network error during verification still records the replay flow and returns `passed: false` with details;
 it is not a scope bypass.
+
+## Runtime orchestration tool (standalone Durable runtime)
+
+These tools exist only in `apps/hiena`'s Durable runtime, not in the `@pi-hiena/pi` extension. Report export is
+not a model tool: the only export path is the user CLI (`hiena export`, see [data-model.md](data-model.md#retention-and-export)),
+audited as `export` with actor `user`.
+
+### `subagent`
+
+Available to the lead conversation in `hiena run`/`hiena chat`. Creates a task-owned Durable child conversation
+for one fixed role and returns its final assistant answer. Each role has an enforced tool allowlist configured in
+Durable's per-conversation agent; calling a tool outside the allowlist fails with Durable's tool-unavailable
+error before reaching the service. Children do not get the `subagent` tool (no recursive delegation) and inherit
+the approval `beforeTool` hook, so user approval gates apply to child tool calls as well. Role instructions
+describe the role; the allowlist is the enforcement.
+
+| Role | Allowed Hiena tools |
+| --- | --- |
+| `recon` | `scope_status`, `flow_search`, `flow_get`, `flow_diff`, `flow_messages`, `proxy_status`, `recon_endpoints`, `evidence_list`, `finding_get`, `finding_list` |
+| `web` | `scope_status`, all `browser_*` tools, `http_send`, `flow_search`, `flow_get`, `flow_replay`, `flow_diff`, `flow_messages`, `proxy_status`, `recon_endpoints`, `evidence_save`, `evidence_list`, `finding_create`, `finding_update`, `finding_get`, `finding_list` |
+| `validator` | all `recon` tools plus `finding_verify` only |
+
+The lead conversation gets all Hiena tools plus `subagent`; only `validator` and the lead can call
+`finding_verify`, so only those workflows can produce verified findings. Child conversations may be resumed by a
+replay-safe rerun via task ownership; failed or unanswered children return an error result with role/status
+details.
+
+```ts
+{ role: "recon" | "web" | "validator", task: string }
+→ text answer; details: { conversationId: string, role: string, status: "done" }
+// error result (isError): details: { conversationId, role, status: "unanswered" | "done" }
+```
 
 ## Scope tool
 

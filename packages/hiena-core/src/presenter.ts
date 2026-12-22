@@ -112,7 +112,8 @@ export async function presentBody(
 	};
 }
 
-function isTextMime(mime: string | null, bytes: Buffer): boolean {
+/** Returns true when bytes with the given MIME should be treated as text. */
+export function isTextMime(mime: string | null, bytes: Buffer): boolean {
 	if (mime !== null) {
 		const lower = mime.toLowerCase();
 		if (lower.startsWith("text/")) return true;

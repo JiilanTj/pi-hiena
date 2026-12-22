@@ -59,6 +59,7 @@ export const CONTROL_ACTIONS = [
 	"payload_add",
 	"payload_list",
 	"payload_remove",
+	"report_export",
 	"inspector_start",
 	"inspector_stop",
 	"inspector_status",

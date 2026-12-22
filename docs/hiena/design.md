@@ -378,9 +378,17 @@ CLI, audited with actor `user`.
   rediscovered from the Durable task graph after a restart. Subagent tool allowlists remain phase 5.
   Reference patterns are in `packages/durable/README.md` and `apps/p4/docs/harness.md`; Hiena does not depend on
   Chord/p4 unless the local web inspector adopts Chord's web client.
-- **Phase 5**: role separation through Durable subagent allowlists: recon (read-only extraction tools), web
-  (browser + flows), validator (`finding_verify` only, cannot create evidence), lead (orchestration). No
-  subagents in the MVP.
+- **Phase 5** (implemented 2026-12-22): role separation through Durable subagent allowlists (D22). The
+  runtime-only `subagent(role, task)` tool on the lead conversation creates a task-owned child conversation
+  configured in the creation commit with a fixed tool subset and role instructions, without the `subagent`
+  extension (no recursive delegation). `recon` gets read-only tools (`scope_status`, flow reads/diff/messages,
+  `proxy_status`, `recon_endpoints`, `evidence_list`, `finding_get`/`list`); `web` gets `scope_status`, the
+  browser tools, `http_send`, flow reads/replay/diff/messages, `proxy_status`, `recon_endpoints`, `evidence_save`/
+  `list`, and `finding_create`/`update`/`get`/`list`; `validator` gets the read tools plus `finding_verify` only.
+  Only `validator` and the lead can produce verified findings; the lead keeps all Hiena tools plus `subagent`.
+  The approval `beforeTool` hook extension is selected in every child, so configured approval gates apply to
+  child tool calls too. Child conversation IDs are reported in tool details; failed/unavailable tools are
+  rejected by Durable before reaching the service. Reports are user CLI exports (D22).
 
 ## 11. Web inspector and desktop shell
 
@@ -429,6 +437,8 @@ These are explicitly undecided; resolve in the named phase and log the decision 
 5. Exact path-canonicalization edge cases for scope matching (encoded slashes, dot segments, trailing dots in
    hostnames) are pinned by implementation tests before phase 1 ships.
 6. Report formats for export (Markdown/JSON/HTML) and whether reports embed raw request/response or redacted
-   views. (phase 5)
+   views. (phase 5) **Resolved (D22):** Markdown (default) and JSON from one report document; redacted headers and
+   bounded body previews by default, raw headers/stored bodies only with explicit CLI `hiena export --raw`
+   (actor user, audited).
 7. Retention defaults and automatic pruning policy (`hiena gc` exists on demand). (later phase)
 8. Whether Pi's built-in `bash` should be offered in the default Hiena profile or only with isolation (phase 6).
